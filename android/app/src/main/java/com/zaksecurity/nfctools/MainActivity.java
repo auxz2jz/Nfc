@@ -1,5 +1,9 @@
 package com.zaksecurity.nfctools;
 
+import android.Manifest;
+import android.location.Location;
+import android.location.LocationListener;
+import android.location.LocationManager;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.*;
@@ -46,14 +50,100 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
     String storageError="";
     String mockOfficer="", shiftSite="", shiftStarted="";
     String exportData=null;
-    static final int PICK_IMPORT=61, SAVE_EXPORT=62;
+    static final int PICK_IMPORT=61, SAVE_EXPORT=62, LOCATION_PERMISSION=63;
+    LocationManager locationManager;
+    LocationListener locationListener;
+    final List<ScanFix> locationFixes=new ArrayList<>();
+    Runnable locationWait;
+    long waitingScanElapsedMs;
+    String locationReason="Location not requested";
+    boolean locationEnabled=true;
+    boolean fineLocation(){return checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)==PackageManager.PERMISSION_GRANTED;}
+    boolean coarseLocation(){return checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION)==PackageManager.PERMISSION_GRANTED;}
+    boolean locationGranted(){return fineLocation()||coarseLocation();}
+    boolean locationWasAsked(){return getPreferences(MODE_PRIVATE).getBoolean("locationPermissionAsked",false);}
+    void requestScanLocation(){
+        getPreferences(MODE_PRIVATE).edit().putBoolean("locationPermissionAsked",true).apply();
+        requestPermissions(new String[]{Manifest.permission.ACCESS_FINE_LOCATION,Manifest.permission.ACCESS_COARSE_LOCATION},LOCATION_PERMISSION);
+    }
+    @Override public void onRequestPermissionsResult(int requestCode,String[] permissions,int[] grantResults){
+        super.onRequestPermissionsResult(requestCode,permissions,grantResults);
+        if(requestCode==LOCATION_PERMISSION){
+            setStatus(locationGranted()?"Location permission granted. Tap Scan again.":"Location permission not granted. NFC scans still work.");
+            render();
+        }
+    }
+    void locationControls(){
+        boolean granted=locationGranted();
+        panelText(body,"Scan location: "+(locationEnabled?"ON":"OFF")+"\nPermission: "+(fineLocation()?"Precise":granted?"Approximate":"Not granted"));
+        button(body,locationEnabled?"Turn scan location off":"Turn scan location on",()->{
+            if(busy){setStatus("Finish the current scan first.");return;}
+            cancelScan(false);locationEnabled=!locationEnabled;
+            getPreferences(MODE_PRIVATE).edit().putBoolean("locationEnabled",locationEnabled).apply();
+            setStatus("Scan location "+(locationEnabled?"enabled.":"disabled."));render();
+        },false);
+        if(locationEnabled&&!fineLocation()){
+            button(body,granted?"Location permission settings":"Grant location permission",()->{
+                if(busy)return;cancelScan(false);
+                if(locationWasAsked())startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,android.net.Uri.parse("package:"+getPackageName())));
+                else requestScanLocation();
+            },false);
+        }
+        note(body,"Coordinates are phone metadata, captured during scans only. Saved backups and test checkpoint logs include the location; physical NFC contents are unchanged.");
+    }
+    void recordFix(Location l){
+        if(l==null||!l.hasAccuracy())return;
+        ScanFix f=new ScanFix(l.getLatitude(),l.getLongitude(),l.getAccuracy(),l.getProvider()==null?"unknown":l.getProvider(),l.getTime(),l.getElapsedRealtimeNanos()/1000000L);
+        if(!f.valid())return;
+        locationFixes.add(f);
+        if(locationFixes.size()>80)locationFixes.remove(0);
+        if(locationWait!=null&&ScanFix.choose(locationFixes,waitingScanElapsedMs)!=null)finishLocationWait();
+    }
+    void startLocation(Request r){
+        stopLocation();locationFixes.clear();
+        r.captureLocation=locationEnabled&&!r.kind.equals("write");
+        if(!r.captureLocation){locationReason="Location tagging disabled";return;}
+        if(!locationGranted()){locationReason="Unavailable (permission not granted)";return;}
+        if(locationManager==null){locationReason="Unavailable (no location service)";return;}
+        locationReason="Unavailable (no recent location fix)";
+        LocationListener listener=new LocationListener(){
+            @Override public void onLocationChanged(Location l){if(locationListener==this)recordFix(l);}
+            @Override public void onProviderEnabled(String provider){}
+            @Override public void onProviderDisabled(String provider){}
+            @Override public void onStatusChanged(String provider,int status,Bundle extras){}
+        };
+        locationListener=listener;
+        boolean registered=false;
+        for(String provider:new String[]{LocationManager.GPS_PROVIDER,LocationManager.NETWORK_PROVIDER}){
+            if(LocationManager.GPS_PROVIDER.equals(provider)&&!fineLocation())continue;
+            try{
+                if(!locationManager.isProviderEnabled(provider))continue;
+                locationManager.requestLocationUpdates(provider,500L,0f,listener,Looper.getMainLooper());
+                registered=true;
+                Location cached=locationManager.getLastKnownLocation(provider);
+                if(cached!=null&&SystemClock.elapsedRealtime()-cached.getElapsedRealtimeNanos()/1000000L<=ScanFix.MAX_BEFORE_MS)recordFix(cached);
+            }catch(Exception ignored){}
+        }
+        if(!registered){stopLocation();locationReason="Unavailable (location services off or no permitted provider)";}
+    }
+    void stopLocation(){
+        if(locationListener!=null&&locationManager!=null)try{locationManager.removeUpdates(locationListener);}catch(Exception ignored){}
+        locationListener=null;
+    }
+    void finishLocationWait(){
+        Runnable finish=locationWait;
+        if(finish==null)return;
+        locationWait=null;handler.removeCallbacks(finish);finish.run();
+    }
     static class Request {
-        final String kind; final TagSnapshot source; final boolean allowFormat;
+        final String kind; final TagSnapshot source; final boolean allowFormat; boolean captureLocation;
         Request(String k,TagSnapshot s,boolean f){kind=k;source=s;allowFormat=f;}
     }
     @Override public void onCreate(Bundle state){
         super.onCreate(state);
         adapter=NfcAdapter.getDefaultAdapter(this);
+        locationManager=(LocationManager)getSystemService(LOCATION_SERVICE);
+        locationEnabled=getPreferences(MODE_PRIVATE).getBoolean("locationEnabled",true);
         loadStore();
         stopEmulation(false);
         if(state!=null){tab=state.getString("tab","Scan");status="Emulate".equals(tab)?"Emulation stopped after app restart. Tap Start to arm it again.":state.getString("status","Ready");}
@@ -69,9 +159,9 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
         });
     }
     @Override protected void onPause(){
-        suspendEmulation();resumed=false;cancelScan(false);super.onPause();
+        suspendEmulation();resumed=false;cancelScan(false);stopLocation();finishLocationWait();super.onPause();
     }
-    @Override protected void onDestroy(){stopEmulation(false);handler.removeCallbacksAndMessages(null);super.onDestroy();}
+    @Override protected void onDestroy(){stopEmulation(false);stopLocation();locationWait=null;handler.removeCallbacksAndMessages(null);super.onDestroy();}
     boolean supportsHce(){return getPackageManager().hasSystemFeature(PackageManager.FEATURE_NFC_HOST_CARD_EMULATION);}
     int dp(int n){return (int)(n*getResources().getDisplayMetrics().density+0.5f);}
     GradientDrawable rounded(int color,int radius){GradientDrawable d=new GradientDrawable();d.setColor(color);d.setCornerRadius(dp(radius));return d;}
@@ -101,7 +191,7 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
         if(Build.VERSION.SDK_INT>=30)root.setOnApplyWindowInsetsListener((v,i)->{android.graphics.Insets b=i.getInsets(WindowInsets.Type.systemBars());v.setPadding(dp(14)+b.left,dp(10)+b.top,dp(14)+b.right,dp(10)+b.bottom);return i;});
         else root.setFitsSystemWindows(true);
         TextView title=label("ZAK NFC Tools",24,TEXT);title.setTypeface(null,Typeface.BOLD);add(root,title);
-        note(root,"Native Android  •  v0.1.1  •  Offline");
+        note(root,"Native Android  •  v0.1.2  •  Offline");
         LinearLayout nav=column();
         for(int i=0;i<tabs.length;i+=4){
             LinearLayout line=row();
@@ -120,6 +210,7 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
     void scanScreen(){
         heading(body,"Read NFC tag");note(body,"Tap Scan, then hold one tag near the phone. Hardware ID (UID) is read from the NFC controller, not an NDEF record.");
         button(body,"Scan tag",()->arm(new Request("scan",null,false)),true);button(body,"Cancel scan",()->cancelScan(true),false);
+        locationControls();
         if(last!=null){gap(body,6);heading(body,TagSnapshot.visible(last.uid));note(body,"Hardware ID (UID)");panelText(body,last.summary());
             button(body,"Save this tag as backup",()->savePrompt(last),true);
             button(body,"Use as Tag A",()->{compare[0]=last;go("Compare");},false);
@@ -159,6 +250,7 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
         if(!storageError.isEmpty()){setStatus("Backup store cannot be modified until recovered.");return;}
         if(backups.size()>=200){setStatus("Backup limit reached. Export and remove unused backups first.");return;}
         TagSnapshot copy=new TagSnapshot(name.length()>100?name.substring(0,100):name,t.uid,t.captured,t.ndefType,t.tech,t.maxBytes,t.writable,t.ndef,t.origin);
+        copy.scanLocation=t.scanLocation;copy.locationStatus=t.locationStatus;
         backups.add(0,copy);if(persistBackups()){selected=copy;setStatus("Backup saved: "+copy.name);diag("BACKUP_SAVE","records="+copy.records().length+"; UID available="+!copy.uid.isEmpty());}else backups.remove(copy);
         render();
     }
@@ -202,6 +294,7 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
         }else note(body,"Load or scan both tags to compare.");
         compareRow("Field", "Tag A", "Tag B",false);
         compareRow("Hardware ID (UID)",a==null?"—":TagSnapshot.visible(a.uid),b==null?"—":TagSnapshot.visible(b.uid),a!=null&&b!=null&&"Different".equals(uidResult(a,b)));
+        compareRow("Scan location",a==null?"—":a.locationSummary(),b==null?"—":b.locationSummary(),false);
         compareRow("Name",a==null?"—":a.name,b==null?"—":b.name,false);
         compareRow("Tech / format",a==null?"—":a.ndefType,b==null?"—":b.ndefType,false);
         compareRow("Capacity",a==null||a.maxBytes<0?"—":a.maxBytes+" bytes",b==null||b.maxBytes<0?"—":b.maxBytes+" bytes",a!=null&&b!=null&&a.maxBytes!=b.maxBytes);
@@ -315,14 +408,16 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
         button(body,"Clock in (test)",()->{mockOfficer=officer.getText().toString().trim();shiftSite=site.getText().toString().trim();if(mockOfficer.isEmpty()||shiftSite.isEmpty()){setStatus("Enter officer and site.");return;}shiftStarted=Instant.now().toString();patrolEvent("CLOCK_IN",null);setStatus("Test shift started.");render();},true);
         button(body,"Scan test checkpoint",()->{if(shiftStarted.isEmpty()){setStatus("Clock in first.");return;}arm(new Request("patrol",null,false));},false);
         button(body,"Clock out (test)",()->{if(!shiftStarted.isEmpty()){patrolEvent("CLOCK_OUT",null);shiftStarted="";setStatus("Test shift ended.");render();}},false);
+        locationControls();
         note(body,shiftStarted.isEmpty()?"No test shift active":"Test shift: "+shiftSite+" • "+shiftStarted);
+        if(!patrolLogs.isEmpty()){JSONObject event=patrolLogs.get(0);JSONObject loc=event.optJSONObject("scanLocation");if(loc!=null)panelText(body,String.format(Locale.US,"Last test event location: %.6f, %.6f (±%.1f m)",loc.optDouble("latitude"),loc.optDouble("longitude"),loc.optDouble("accuracyMeters")));else if(event.has("locationStatus"))panelText(body,event.optString("locationStatus"));}
         button(body,"Export test patrol logs",()->exportFile(new JSONArray(patrolLogs).toString(),"zak-nfc-patrol-test.json"),false);
     }
-    void patrolEvent(String type,TagSnapshot tag){try{JSONObject o=new JSONObject().put("testOnly",true).put("event",type).put("time",Instant.now().toString()).put("officer",mockOfficer).put("site",shiftSite);if(tag!=null)o.put("hardwareUid",tag.uid).put("ndefRecords",tag.records().length);patrolLogs.add(0,o);if(patrolLogs.size()>200)patrolLogs.remove(patrolLogs.size()-1);
+    void patrolEvent(String type,TagSnapshot tag){try{JSONObject o=new JSONObject().put("testOnly",true).put("event",type).put("time",Instant.now().toString()).put("officer",mockOfficer).put("site",shiftSite);if(tag!=null){o.put("hardwareUid",tag.uid).put("ndefRecords",tag.records().length).put("scanTime",tag.captured).put("locationStatus",tag.locationStatus);if(tag.scanLocation!=null)o.put("scanLocation",tag.scanLocation);}patrolLogs.add(0,o);if(patrolLogs.size()>200)patrolLogs.remove(patrolLogs.size()-1);
         getSharedPreferences("patrol_test",MODE_PRIVATE).edit().putString("events",new JSONArray(patrolLogs).toString()).apply();
         }catch(Exception ignored){}}
     void logsScreen(){
-        heading(body,"Diagnostics");note(body,"Diagnostic events omit actual UIDs and NDEF payload contents. Patrol test logs are separate.");
+        heading(body,"Diagnostics");note(body,"Diagnostic events omit actual UIDs, NDEF payload contents and location coordinates. Patrol test logs are separate.");
         panelText(body,"Android API "+Build.VERSION.SDK_INT+"\nNFC adapter: "+(adapter!=null)+"\nEnabled: "+(adapter!=null&&adapter.isEnabled())+"\nHCE: "+supportsHce()+"\nBackups: "+backups.size());
         button(body,"Export diagnostics JSON",()->exportFile(new JSONArray(diagnostics).toString(),"zak-nfc-diagnostics.json"),true);
         for(JSONObject j:diagnostics)panelText(body,j.optString("time")+" • "+j.optString("event")+"\n"+j.optString("detail"));
@@ -332,35 +427,67 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
         if(!resumed||busy){setStatus("Wait for the current operation.");return;}
         if(adapter==null||!adapter.isEnabled()){setStatus("Enable NFC and retry.");return;}
         stopEmulation(false);cancelScan(false);
+        if(!r.kind.equals("write")&&locationEnabled&&!locationGranted()&&!locationWasAsked()){
+            setStatus("Grant location access if desired, then tap Scan again.");requestScanLocation();return;
+        }
+        startLocation(r);
         pending.set(r);
         String msg=r.kind.equals("write")?"Hold a blank replacement tag. Keep the original away.":r.kind.startsWith("compare")?"Hold Tag "+sides[Integer.parseInt(r.kind.substring(7))]+".":"Hold the tag against the back of your phone.";
-        setStatus(msg);
+        setStatus(msg+(r.captureLocation?(locationListener!=null?" Seeking location.":" "+locationReason+"."):""));
         try {adapter.enableReaderMode(this,this,NfcAdapter.FLAG_READER_NFC_A|NfcAdapter.FLAG_READER_NFC_B|NfcAdapter.FLAG_READER_NFC_F|NfcAdapter.FLAG_READER_NFC_V|NfcAdapter.FLAG_READER_NFC_BARCODE,null);
-            handler.postDelayed(()->{if(pending.compareAndSet(r,null)){disableReader();setStatus("Scan timed out after 30 seconds.");diag("TIMEOUT",r.kind);}},30000);
-        } catch(Exception ex){pending.set(null);setStatus("Could not activate reader: "+ex.getMessage());}
+            handler.postDelayed(()->{if(pending.compareAndSet(r,null)){disableReader();stopLocation();setStatus("Scan timed out after 30 seconds.");diag("TIMEOUT",r.kind);}},30000);
+        } catch(Exception ex){pending.set(null);stopLocation();setStatus("Could not activate reader: "+ex.getMessage());}
     }
     void disableReader(){if(adapter!=null)try{adapter.disableReaderMode(this);}catch(Exception ignored){}}
-    void cancelScan(boolean announce){Request p=pending.getAndSet(null);if(!busy)disableReader();if(announce)setStatus(busy?"Operation already in progress; hold tag until it finishes.":p==null?"No active scan.":"Scan cancelled.");}
+    void cancelScan(boolean announce){
+        Request p=pending.getAndSet(null);
+        if(locationWait!=null){finishLocationWait();return;}
+        if(!busy){disableReader();stopLocation();}
+        if(announce)setStatus(busy?"Operation already in progress; hold tag until it finishes.":p==null?"No active scan.":"Scan cancelled.");
+    }
     @Override public void onTagDiscovered(Tag tag){
         Request request=pending.getAndSet(null);if(request==null)return;
         busy=true;
+        final long scanElapsedMs=SystemClock.elapsedRealtime();
+        final String scanTime=Instant.now().toString();
         TagSnapshot captured=null;String result=null,error=null;
         try{
             if(request.kind.equals("write")){boolean verified=writeTag(tag,request.source,request.allowFormat);result=verified?"Write complete. Read-back matched source NDEF bytes. Scan again to compare hardware IDs.":"Format/write completed; not yet verified. Re-scan the replacement and compare.";}
-            else {captured=readTag(tag);result="Read complete. Hardware ID: "+TagSnapshot.visible(captured.uid);}
+            else {captured=readTag(tag);captured.captured=scanTime;result="Read complete. Hardware ID: "+TagSnapshot.visible(captured.uid);}
         }catch(Exception e){error=e.getClass().getSimpleName()+": "+(e.getMessage()==null?"NFC operation failed":e.getMessage());}
         final TagSnapshot c=captured;final String success=result,fail=error;
         runOnUiThread(()->{
-            busy=false;disableReader();
+            disableReader();
+            if(c!=null&&request.captureLocation){
+                final Runnable finish=()->{
+                    locationWait=null;
+                    ScanFix fix=ScanFix.choose(locationFixes,scanElapsedMs);
+                    c.attachLocation(fix,scanElapsedMs,locationReason);
+                    stopLocation();completeScan(request,c,success,fail);
+                };
+                long remaining=ScanFix.MAX_AFTER_MS-(SystemClock.elapsedRealtime()-scanElapsedMs);
+                if(ScanFix.choose(locationFixes,scanElapsedMs)==null&&locationListener!=null&&resumed&&remaining>0){
+                    waitingScanElapsedMs=scanElapsedMs;
+                    setStatus("NFC read complete. Waiting briefly for a location fix…");
+                    locationWait=finish;handler.postDelayed(finish,remaining);
+                }else finish.run();
+            }else{
+                if(c!=null)c.locationStatus="Location tagging disabled";
+                stopLocation();completeScan(request,c,success,fail);
+            }
+        });
+    }
+    void completeScan(Request request,TagSnapshot c,String success,String fail){
+            busy=false;
             if(fail!=null){setStatus("Failed: "+fail);diag("NFC_ERROR",request.kind+"; "+fail.split(":")[0]);return;}
             setStatus(success);
             if(c!=null){
                 if(request.kind.startsWith("compare")){int idx=Integer.parseInt(request.kind.substring(7));compare[idx]=c;comparisonDiagnostic();}
                 else {last=c;if(request.kind.equals("patrol")){patrolEvent("CHECKPOINT_SCAN",c);setStatus("Demo checkpoint logged. "+success);}}
-                diag("NFC_READ","records="+c.records().length+"; UID available="+!c.uid.isEmpty());
+                diag("NFC_READ","records="+c.records().length+"; UID available="+!c.uid.isEmpty()+"; location="+(c.scanLocation!=null?"captured":c.locationStatus));
+                setStatus(status+" • "+(c.scanLocation!=null?"Location captured":c.locationStatus));
             } else {diag("NFC_WRITE",success.startsWith("Write complete")?"NDEF verified":"Format/write; re-scan required");compare[0]=request.source;}
             render();
-        });
     }
     TagSnapshot readTag(Tag tag) throws Exception {
         String uid=tag.getId()==null?"":TagSnapshot.hex(tag.getId());String[] tech=tag.getTechList();
