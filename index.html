@@ -120,6 +120,8 @@
       color: #fff;
     }
     .hidden { display: none; }
+    #backupRaw { max-height: 300px; overflow: auto; font-size: 12px; }
+    details summary { color: var(--muted); padding: 10px 0; cursor: pointer; }
     .logItem {
       border-bottom: 1px solid #3a3a3d;
       padding: 10px 0;
@@ -154,11 +156,12 @@
 <body>
 <div class="wrap">
   <h1>ZAK NFC Patrol Test App</h1>
-  <div class="small">For Android Chrome + HTTPS + NTAG215/NDEF tags. Logs are stored locally in this browser for testing.</div>
+  <div class="small">For Android Chrome + HTTPS + NTAG215/NDEF tags. Logs and tag backups are stored locally in this browser for testing.</div>
 
   <div class="tabs">
     <button onclick="showSection('scanSec')">Scan</button>
     <button onclick="showSection('writeSec')">Write</button>
+    <button onclick="showSection('backupSec')">Backup/Restore</button>
     <button onclick="showSection('loginSec')">Login/Shift</button>
     <button onclick="showSection('logsSec')">Logs</button>
     <button onclick="showSection('toolsSec')">Tools</button>
@@ -240,6 +243,40 @@
     <div id="writeStatus" class="status">Waiting to write.</div>
   </section>
 
+  <section id="backupSec" class="card hidden">
+    <h2>NFC Backup &amp; Restore</h2>
+    <div class="small">Back up tags you own or are authorized to manage. Copies all NDEF records exposed by the browser, including their raw payload bytes, metadata and original UID. Factory UID, chip memory, passwords and lock bits are not writable through Web NFC.</div>
+    <div class="subcard">
+      <h3>1. Capture original</h3>
+      <label for="backupName">Backup name (optional)</label>
+      <input id="backupName" maxlength="100" placeholder="e.g. Front gate checkpoint">
+      <button class="btn-green" onclick="captureBackup()">Scan &amp; Save Original Tag</button>
+    </div>
+    <div class="subcard">
+      <h3>2. Saved backups</h3>
+      <label for="backupSelect">Select a stored tag</label>
+      <select id="backupSelect" onchange="selectBackup()"></select>
+      <div id="backupDetails" class="status">No backups yet.</div>
+      <details><summary>View full captured record data (Base64)</summary><pre id="backupRaw" class="status"></pre></details>
+      <div class="row">
+        <button class="btn-gray" onclick="exportBackup()">Export Selected</button>
+        <button class="btn-red" onclick="deleteBackup()">Delete Selected</button>
+      </div>
+      <label for="backupImport">Import a saved backup JSON</label>
+      <input id="backupImport" type="file" accept=".json,application/json" onchange="importBackup(this)">
+      <div class="small">Backups stay in this browser. Export copies before clearing browser data. Tags may contain sensitive data; keep exported files private.</div>
+    </div>
+    <div class="subcard">
+      <h3>3. Restore onto a new tag</h3>
+      <div class="small">Remove the original tag. Use a blank, writable tag with sufficient capacity. Existing NDEF data will not be overwritten in this mode.</div>
+      <button class="btn-blue" onclick="restoreBackup()">Write Selected Backup to Blank Tag</button>
+      <button class="btn-yellow" onclick="verifyBackup()">Scan Replacement &amp; Verify</button>
+      <div class="small">After writing, remove the new tag, then tap Verify and present the replacement again. Its UID will be shown separately; the recorded checkpoint ID stays in the copied NDEF data.</div>
+    </div>
+    <button class="btn-gray" onclick="cancelBackupOperation()">Cancel NFC Operation</button>
+    <div id="backupStatus" class="status" role="status" aria-live="polite">Ready.</div>
+  </section>
+
   <section id="loginSec" class="card hidden">
     <h2>3. Mock Login + Clock In / Clock Out</h2>
 
@@ -308,14 +345,336 @@
 
 <script>
 let activeScanAbort = null;
+function stopLegacyNfc() {
+  if (activeScanAbort) { activeScanAbort.abort(); activeScanAbort = null; }
+}
+
+const BACKUP_KEY = "zakNfcBackupsV1";
+let backupSelectedId = "";
+let backupOperation = null;
+
+function bytesToBase64(view) {
+  if (view == null) return null;
+  const bytes = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary);
+}
+function base64ToBytes(value) {
+  if (value == null) return new Uint8Array(0);
+  const binary = atob(value);
+  return Uint8Array.from(binary, c => c.charCodeAt(0));
+}
+function captureNdefRecord(record, depth = 0) {
+  if (depth > 32) throw new Error("Record nesting exceeds supported depth.");
+  const result = {
+    recordType: record.recordType,
+    id: record.id ?? null,
+    mediaType: record.mediaType ?? null,
+    encoding: record.encoding ?? null,
+    lang: record.lang ?? null,
+    payloadBase64: bytesToBase64(record.data),
+    nested: null
+  };
+  // Smart posters are reconstructed from child records; external/local types
+  // use raw bytes on restore whenever available.
+  if (record.recordType === "smart-poster" || record.recordType.includes(":")) {
+    try {
+      const children = record.toRecords();
+      if (children) result.nested = Array.from(children, child => captureNdefRecord(child, depth + 1));
+    } catch (e) {
+      if (record.recordType === "smart-poster") result.nested = null;
+    }
+  }
+  return result;
+}
+function captureNdefMessage(event) {
+  return Array.from(event.message.records, record => captureNdefRecord(record));
+}
+function recordToWrite(record) {
+  const type = record.recordType;
+  if (type === "empty") return { recordType: "empty" };
+  const result = { recordType: type };
+  if (record.id !== null) result.id = record.id;
+  const bytes = base64ToBytes(record.payloadBase64);
+  if (type === "text") {
+    result.data = bytes;
+    if (record.encoding !== null) result.encoding = record.encoding;
+    if (record.lang !== null) result.lang = record.lang;
+  } else if (type === "url" || type === "absolute-url") {
+    result.data = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } else if (type === "smart-poster") {
+    if (!record.nested || !record.nested.length) throw new Error("Smart-poster could not be decoded; stored backup retained, but browser cannot restore it safely.");
+    result.data = { records: record.nested.map(recordToWrite) };
+  } else if (type === "mime") {
+    if (!record.mediaType) throw new Error("Missing MIME type; cannot restore this record safely.");
+    result.mediaType = record.mediaType;
+    result.data = bytes;
+  } else if (type === "unknown" || type.includes(":")) {
+    result.data = record.payloadBase64 === null && record.nested
+      ? { records: record.nested.map(recordToWrite) } : bytes;
+  } else {
+    throw new Error("Unsupported browser record type: " + type);
+  }
+  return result;
+}
+function normalizeRecord(r, depth = 0) {
+  if (!r || typeof r !== "object" || typeof r.recordType !== "string" || !r.recordType || r.recordType.length > 255 || depth > 32) {
+    throw new Error("Invalid backup record.");
+  }
+  const result = { recordType: r.recordType };
+  for (const key of ["id", "mediaType", "encoding", "lang", "payloadBase64"]) {
+    if (r[key] !== null && typeof r[key] !== "string") throw new Error("Invalid field: " + key);
+    result[key] = r[key];
+  }
+  if (result.payloadBase64 !== null) {
+    const bytes = base64ToBytes(result.payloadBase64);
+    if (bytesToBase64(bytes) !== result.payloadBase64) throw new Error("Invalid or noncanonical Base64 payload.");
+  }
+  if (r.nested !== null && !Array.isArray(r.nested)) throw new Error("Invalid nested records.");
+  result.nested = r.nested === null ? null : r.nested.map(child => normalizeRecord(child, depth + 1));
+  return result;
+}
+function normalizeBackup(b) {
+  if (!b || b.format !== "zak-ndef-backup" || b.version !== 1 ||
+      typeof b.name !== "string" || typeof b.capturedAt !== "string" ||
+      typeof b.sourceUid !== "string" || !Array.isArray(b.records)) {
+    throw new Error("Not a supported ZAK NFC backup file.");
+  }
+  if (b.records.length > 1024) throw new Error("Too many records.");
+  return {
+    format: "zak-ndef-backup", version: 1,
+    id: typeof b.id === "string" && b.id ? b.id : newBackupId(),
+    name: b.name.slice(0,100), capturedAt: b.capturedAt, sourceUid: b.sourceUid,
+    records: b.records.map(r => normalizeRecord(r))
+  };
+}
+function newBackupId() {
+  return Date.now().toString(36) + "-" + Math.random().toString(36).slice(2,12);
+}
+function loadBackups() {
+  const data = JSON.parse(localStorage.getItem(BACKUP_KEY) || "[]");
+  if (!Array.isArray(data)) throw new Error("Stored backups are not readable. Do not clear the browser data.");
+  return data.map(normalizeBackup);
+}
+function storeBackups(backups) {
+  localStorage.setItem(BACKUP_KEY, JSON.stringify(backups));
+}
+function saveNewBackup(b) {
+  const backups = loadBackups();
+  const normalized = normalizeBackup(b);
+  normalized.id = newBackupId();
+  backups.unshift(normalized);
+  storeBackups(backups);
+  backupSelectedId = normalized.id;
+  renderBackups();
+  return normalized;
+}
+function selectedBackup() {
+  return loadBackups().find(b => b.id === backupSelectedId) || null;
+}
+function selectBackup() {
+  if (backupOperation) cancelBackupOperation();
+  backupSelectedId = $("backupSelect").value;
+  renderBackups();
+}
+function renderBackups() {
+  try {
+    const backups = loadBackups();
+    const select = $("backupSelect");
+    select.textContent = "";
+    if (!backups.some(b => b.id === backupSelectedId)) backupSelectedId = backups[0]?.id || "";
+    const placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent = backups.length ? "Choose a backup" : "No saved backups";
+    select.appendChild(placeholder);
+    for (const b of backups) {
+      const option = document.createElement("option");
+      option.value = b.id;
+      option.textContent = b.name + " • " + (b.sourceUid || "UID unavailable") + " • " + b.records.length + " records";
+      select.appendChild(option);
+    }
+    select.value = backupSelectedId;
+    const b = backups.find(x => x.id === backupSelectedId);
+    $("backupRaw").textContent = b ? JSON.stringify(b, null, 2) : "";
+    if (!b) {
+      $("backupDetails").textContent = "No backup selected.";
+      return;
+    }
+    const lines = [
+      "Name: " + b.name, "Captured: " + new Date(b.capturedAt).toLocaleString(),
+      "Original UID: " + (b.sourceUid || "Not supplied by browser"),
+      "Record count: " + b.records.length,
+      "Exposed payload bytes: " + b.records.reduce((n,r) => n + base64ToBytes(r.payloadBase64).length,0)
+    ];
+    b.records.forEach((r,i) => {
+      lines.push("\nRecord " + (i+1) + ": " + r.recordType);
+      if (r.id !== null) lines.push("ID: " + r.id);
+      if (r.mediaType !== null) lines.push("MIME: " + r.mediaType);
+      if (r.lang !== null) lines.push("Language: " + r.lang);
+      if (r.encoding !== null) lines.push("Encoding: " + r.encoding);
+      if (r.recordType === "text" || r.recordType === "url" || r.recordType === "absolute-url" ||
+          (r.mediaType && (/^text\//.test(r.mediaType) || r.mediaType.includes("json")))) {
+        try { lines.push("Data: " + new TextDecoder(r.encoding || "utf-8").decode(base64ToBytes(r.payloadBase64))); }
+        catch(e) { lines.push("Text preview unavailable; raw bytes retained."); }
+      }
+    });
+    $("backupDetails").textContent = lines.join("\n");
+  } catch (error) {
+    $("backupDetails").textContent = "Backup storage error: " + error.message;
+  }
+}
+function backupStatus(text) {
+  $("backupStatus").textContent = text;
+}
+function cancelBackupOperation(announce = true) {
+  if (backupOperation) {
+    const op = backupOperation;
+    backupOperation = null;
+    clearTimeout(op.timer);
+    op.controller.abort();
+    if (announce) backupStatus("Cancelled. No further tag operation is active.");
+  } else if (announce) backupStatus("No NFC operation is active.");
+}
+function beginBackupOperation() {
+  stopLegacyNfc();
+  cancelBackupOperation(false);
+  if (!("NDEFReader" in window)) throw new Error("Web NFC unavailable. Open this HTTPS page in Chrome on an NFC-enabled Android phone.");
+  const op = { controller: new AbortController(), timer: null };
+  backupOperation = op;
+  op.timer = setTimeout(() => {
+    if (backupOperation === op) {
+      cancelBackupOperation(false);
+      backupStatus("Timed out after 30 seconds. Try again.");
+    }
+  }, 30000);
+  return op;
+}
+function finishBackupOperation(op) {
+  if (backupOperation !== op) return false;
+  cancelBackupOperation(false);
+  return true;
+}
+async function readBackupTag(message, onRead) {
+  let op;
+  try {
+    op = beginBackupOperation();
+    const reader = new NDEFReader();
+    reader.onreadingerror = () => {
+      if (backupOperation === op) backupStatus("Could not read this tag. Reposition it or try a compatible NDEF tag.");
+    };
+    reader.onreading = event => {
+      if (!finishBackupOperation(op)) return;
+      try { onRead(event); } catch (e) { backupStatus("Read completed, but operation failed: " + e.message); }
+    };
+    backupStatus(message + "\nHold one tag against the back of your phone.");
+    await reader.scan({ signal: op.controller.signal });
+  } catch(error) {
+    if (!op || finishBackupOperation(op)) backupStatus("Scan failed: " + error.message);
+  }
+}
+function captureBackup() {
+  readBackupTag("Waiting for the ORIGINAL tag.", event => {
+    const b = saveNewBackup({
+      format: "zak-ndef-backup", version: 1, name: $("backupName").value.trim() || "NFC tag " + (event.serialNumber || new Date().toLocaleString()),
+      capturedAt: isoNow(), sourceUid: event.serialNumber || "", records: captureNdefMessage(event)
+    });
+    $("backupName").value = "";
+    backupStatus("Backup saved.\nOriginal UID: " + (b.sourceUid || "Unavailable") + "\nRecords: " + b.records.length + "\nRemove the original before writing a new tag.");
+    addLog("NFC_BACKUP_SAVED", { recordCount: b.records.length, uidAvailable: !!b.sourceUid });
+  });
+}
+function exportBackup() {
+  try {
+    const b = selectedBackup();
+    if (!b) throw new Error("Select a backup first.");
+    const url = URL.createObjectURL(new Blob([JSON.stringify(b, null, 2)], {type:"application/json"}));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "zak-nfc-backup-" + b.id.replace(/[^a-zA-Z0-9_-]/g,"_") + ".json";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    backupStatus("Backup export requested.");
+  } catch(error) { backupStatus("Export failed: " + error.message); }
+}
+async function importBackup(input) {
+  try {
+    cancelBackupOperation(false);
+    const file = input.files[0];
+    if (!file) return;
+    if (file.size > 1024 * 1024) throw new Error("Backup file exceeds 1 MB.");
+    const b = saveNewBackup(JSON.parse(await file.text()));
+    backupStatus("Imported backup: " + b.name);
+  } catch(error) { backupStatus("Import failed: " + error.message); }
+  finally { input.value = ""; }
+}
+function deleteBackup() {
+  try {
+    const b = selectedBackup();
+    if (!b || !confirm("Delete the selected local backup? Export it first if you need a copy.")) return;
+    cancelBackupOperation(false);
+    storeBackups(loadBackups().filter(x => x.id !== b.id));
+    backupSelectedId = "";
+      renderBackups();
+    backupStatus("Backup deleted from this browser.");
+  } catch(error) { backupStatus("Delete failed: " + error.message); }
+}
+async function restoreBackup() {
+  let op;
+  try {
+    const b = selectedBackup();
+    if (!b) throw new Error("Select a backup first.");
+    if (!b.records.length || b.records.every(r => r.recordType === "empty")) throw new Error("This backup has no writable NDEF content.");
+    const data = {records: b.records.map(recordToWrite)};
+    op = beginBackupOperation();
+      const reader = new NDEFReader();
+    backupStatus("Waiting for a BLANK replacement tag.\nKeep the original tag away from the phone. Existing records will not be overwritten.");
+    await reader.write(data, { overwrite: false, signal: op.controller.signal });
+    if (!finishBackupOperation(op)) return;
+    backupStatus("Write reported successful. NOT VERIFIED YET.\nRemove the replacement, tap Verify, then scan it again to compare the saved NDEF data.");
+    addLog("NFC_BACKUP_WRITE", { recordCount: b.records.length, verified: false });
+  } catch(error) {
+    if (!op || finishBackupOperation(op)) {
+      backupStatus("Write failed: " + error.message + "\nUse a blank writable NDEF tag with enough space. No overwrite was requested.");
+      addLog("NFC_BACKUP_WRITE_FAILED", { errorName: error.name || "Error" });
+    }
+  }
+}
+function verifyBackup() {
+  let b;
+  try {
+    b = selectedBackup();
+    if (!b) throw new Error("Select a backup first.");
+  } catch(e) { backupStatus(e.message); return; }
+  readBackupTag("Waiting for the REPLACEMENT tag.", event => {
+    const uid = event.serialNumber || "";
+    const observed = captureNdefMessage(event);
+    const matches = JSON.stringify(observed) === JSON.stringify(b.records);
+    const sameUid = !!uid && !!b.sourceUid && uid.toLowerCase() === b.sourceUid.toLowerCase();
+    const distinctUid = !!uid && !!b.sourceUid && !sameUid;
+    const heading = sameUid ? "Original UID scanned. Scan the replacement instead."
+      : matches ? (distinctUid ? "VERIFIED: all exposed NDEF records match." : "NDEF records match; distinct hardware UID could not be confirmed.")
+      : "NOT VERIFIED: NDEF records differ. Browser normalization or incomplete data may cause differences.";
+    backupStatus(heading + "\nSource UID: " + (b.sourceUid || "Unavailable") +
+      "\nScanned UID: " + (uid || "Unavailable") + "\nExpected records: " + b.records.length +
+      "\nRead records: " + observed.length);
+      addLog("NFC_BACKUP_VERIFY", { recordsMatch: matches, sameUid, distinctUid, recordCount: observed.length });
+  });
+}
+
 
 function $(id) { return document.getElementById(id); }
 function now() { return new Date().toLocaleString(); }
 function isoNow() { return new Date().toISOString(); }
 
 function showSection(id) {
-  ["scanSec","writeSec","loginSec","logsSec","toolsSec","helpSec"].forEach(x => $(x).classList.add("hidden"));
+  stopLegacyNfc();
+  if (backupOperation) cancelBackupOperation();
+  ["scanSec","writeSec","backupSec","loginSec","logsSec","toolsSec","helpSec"].forEach(x => $(x).classList.add("hidden"));
   $(id).classList.remove("hidden");
+  if (id === "backupSec") renderBackups();
   renderState();
 }
 
@@ -371,22 +730,27 @@ async function startNfcRead(statusElement, onRead) {
     statusElement.textContent = "Web NFC is not supported. Use Android Chrome.";
     return;
   }
+  stopLegacyNfc();
+  cancelBackupOperation(false);
+  const controller = new AbortController();
+  activeScanAbort = controller;
   try {
     const ndef = new NDEFReader();
     statusElement.textContent = "NFC scanner is active.\nTouch the tag to the back of the phone now.";
 
-    await ndef.scan();
+    await ndef.scan({ signal: controller.signal });
 
     ndef.onreadingerror = () => {
       statusElement.textContent = "Read error. Try again, or rewrite the tag as NDEF text.";
     };
 
     ndef.onreading = event => {
+      if (controller.signal.aborted) return;
       const result = describeNfcEvent(event);
       onRead(event, result);
     };
   } catch (error) {
-    statusElement.textContent = "Scan failed:\n" + error;
+    if (!controller.signal.aborted) statusElement.textContent = "Scan failed:\n" + error;
   }
 }
 
@@ -494,6 +858,10 @@ async function writeSelectedTag() {
     return;
   }
 
+  stopLegacyNfc();
+  cancelBackupOperation(false);
+  const controller = new AbortController();
+  activeScanAbort = controller;
   const built = buildWriteRecords();
   setWriteProgress(10, "Preparing NDEF payload...\n\n" + built.description);
 
@@ -504,7 +872,8 @@ async function writeSelectedTag() {
     await new Promise(r => setTimeout(r, 500));
 
     setWriteProgress(60, "Writing now...\nDo not move the tag.");
-    await ndef.write({ records: built.records });
+    if (controller.signal.aborted) return;
+    await ndef.write({ records: built.records }, { signal: controller.signal });
 
     setWriteProgress(100, "✅ WRITE COMPLETE\n\nWrote:\n" + built.description + "\n\nNow go to Scan and read the tag back.");
     addLog("NFC_WRITE", {
@@ -512,6 +881,7 @@ async function writeSelectedTag() {
       written: built.description
     });
   } catch (error) {
+    if (controller.signal.aborted) return;
     setWriteProgress(0, "❌ Write failed:\n" + error + "\n\nTry holding the tag longer and flatter against the back of the phone.");
     addLog("NFC_WRITE_FAILED", { error: String(error) });
   }
@@ -701,6 +1071,7 @@ function escapeHtml(text) {
 checkSupport();
 updateWriteForm();
 renderState();
+renderBackups();
 </script>
 </body>
 </html>
