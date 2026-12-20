@@ -1,6 +1,9 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.zaksecurity.nfctools" android:versionCode="2" android:versionName="0.1.1">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.zaksecurity.nfctools" android:versionCode="3" android:versionName="0.1.2">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35"/>
     <uses-permission android:name="android.permission.NFC"/>
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
+    <uses-feature android:name="android.hardware.location.gps" android:required="false"/>
     <uses-feature android:name="android.hardware.nfc" android:required="false"/>
     <uses-feature android:name="android.hardware.nfc.hce" android:required="false"/>
     <application android:label="ZAK NFC Tools" android:allowBackup="false" android:theme="@style/AppTheme">
