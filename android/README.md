@@ -1,4 +1,4 @@
-# ZAK NFC Tools — native Android, v0.1.1
+# ZAK NFC Tools — native Android, v0.1.2
 
 Standalone Java Android app (package com.zaksecurity.nfctools, min SDK 26, target SDK 35). The original GitHub Pages application is retained separately.
 
@@ -11,12 +11,13 @@ Standalone Java Android app (package com.zaksecurity.nfctools, min SDK 26, targe
 - Compare two live scans or saved backups (hardware UID and NDEF bytes separately).
 - Foreground read-only NFC Forum Type 4 HCE test card using a saved NDEF message or synthetic demo.
 - Mock patrol check-ins and separate diagnostic JSON export.
+- v0.1.2: optional foreground scan location (latitude, longitude, horizontal accuracy, fix time, provider, and signed fix-to-scan offset). Enabled by default, asks for Android location permission on first scan. When permission is denied or no current fix exists, NFC remains usable. A location fix must be within 10 seconds before or 8 seconds after detection; otherwise no coordinates are attached. Location is saved with manual backups and test checkpoint logs, shown in comparisons, and never written to the NFC tag or included in diagnostics. No background location permission. Older backups remain readable.
 
 ## Boundaries and validation
 
 This tool is for owned and authorized tags/test readers only. No production credential authentication or protected sectors are copied. Android does not allow an app to select the hardware UID it broadcasts. The original UID is stored only as metadata; the emulated UID is controller-assigned. HCE presents an ISO-DEP Type 4 app, not a Type 2 NTAG215 clone. The application deactivates RF emulation when paused; the explicitly selected in-memory session resumes when the foreground activity returns. Stop or switching tabs ends the session. HCE is never stored as an active session on disk. Some readers won't accept HCE. Web import reconstructs logical NDEF records; it may normalize the wire encoding. Native NDEF serialization is not a raw chip-memory image.
 
-The APK was compiled against the official Android API 35 platform and Build Tools 35.0.0 and signed with a private local test key. Signature and ZIP alignment verified. The pure Java protocol test covers application selection, capability file, exact payload reading, denied writes, out-of-range reads, malformed commands and deactivation. Version 0.1.1 adds lifecycle status synchronization and privacy-preserving reader command/payload coverage telemetry. All 14 protocol and 10 telemetry unit tests passed. The user verified that v0.1.0 launches and can reach its active state on a Samsung S22 Ultra; v0.1.1 and actual reader interoperability still need on-device testing.
+The APK was compiled against the official Android API 35 platform and Build Tools 35.0.0 and signed with a private local test key. Signature and ZIP alignment verified. The pure Java protocol test covers application selection, capability file, exact payload reading, denied writes, out-of-range reads, malformed commands and deactivation. Version 0.1.1 adds lifecycle status synchronization and privacy-preserving reader command/payload coverage telemetry. All 14 protocol and 10 telemetry unit tests passed. The user verified that v0.1.0 launches and can reach its active state on a Samsung S22 Ultra; v0.1.1 and actual reader interoperability still need on-device testing. v0.1.2 adds 11 pure Java location-validation/selection tests; Android location provider behavior still needs physical-device validation.
 
 ## Build
 
