@@ -13,6 +13,8 @@ final class TagSnapshot {
     int maxBytes;
     Boolean writable;
     byte[] ndef;
+    JSONObject scanLocation;
+    String locationStatus="Not recorded (older backup or non-scan)";
     TagSnapshot(String name, String uid, String captured, String type, String[] tech, int maxBytes, Boolean writable, byte[] bytes, String origin){
         this.name=name;this.uid=uid;this.captured=captured;this.ndefType=type;this.tech=tech;this.maxBytes=maxBytes;this.writable=writable;this.ndef=bytes;this.origin=origin;
     }
@@ -27,6 +29,8 @@ final class TagSnapshot {
           .put("name",name).put("hardwareUid",uid).put("capturedAt",captured).put("ndefType",ndefType)
           .put("technologies",new JSONArray(Arrays.asList(tech))).put("maxBytes",maxBytes)
           .put("writable",writable==null?JSONObject.NULL:writable).put("ndefMessageBase64",ndef==null?JSONObject.NULL:enc(ndef)).put("origin",origin);
+        o.put("locationStatus",locationStatus);
+        if(scanLocation!=null)o.put("scanLocation",scanLocation);
         return o;
     }
     static TagSnapshot fromJson(JSONObject o) throws Exception {
@@ -34,7 +38,11 @@ final class TagSnapshot {
             JSONArray ta=o.optJSONArray("technologies");List<String> tech=new ArrayList<>(); if(ta!=null)for(int i=0;i<ta.length();i++)tech.add(ta.getString(i));
             byte[] data=o.isNull("ndefMessageBase64")?null:b64(o.getString("ndefMessageBase64"));
             if(data!=null){if(data.length>131072)throw new Exception("NDEF message too large");new NdefMessage(data);}
-            return new TagSnapshot(o.optString("name","Imported tag"),o.optString("hardwareUid",""),o.optString("capturedAt",Instant.now().toString()),o.optString("ndefType","Unknown"),tech.toArray(new String[0]),o.optInt("maxBytes",-1),o.isNull("writable")?null:o.getBoolean("writable"),data,"Imported/native");
+            TagSnapshot snapshot=new TagSnapshot(o.optString("name","Imported tag"),o.optString("hardwareUid",""),o.optString("capturedAt",Instant.now().toString()),o.optString("ndefType","Unknown"),tech.toArray(new String[0]),o.optInt("maxBytes",-1),o.isNull("writable")?null:o.getBoolean("writable"),data,"Imported/native");
+            snapshot.locationStatus=o.optString("locationStatus","Not recorded (older backup)");
+            snapshot.scanLocation=validatedLocation(o.optJSONObject("scanLocation"));
+            if(snapshot.scanLocation==null&&"Captured".equals(snapshot.locationStatus))snapshot.locationStatus="Unavailable (invalid location data)";
+            return snapshot;
         }
         if("zak-ndef-backup".equals(o.optString("format")) && o.optInt("version")==1){
             JSONArray a=o.getJSONArray("records");List<NdefRecord> records=new ArrayList<>();
@@ -43,6 +51,34 @@ final class TagSnapshot {
             return new TagSnapshot(o.optString("name","Web backup"),o.optString("sourceUid",""),o.optString("capturedAt",Instant.now().toString()),"Web NFC",new String[0],-1,null,data,"Imported/web; reconstructed NDEF");
         }
         throw new Exception("Unsupported backup format");
+    }
+    static JSONObject validatedLocation(JSONObject o){
+        if(o==null)return null;
+        try{
+            double lat=o.getDouble("latitude"),lon=o.getDouble("longitude"),accuracy=o.getDouble("accuracyMeters");
+            long offset=o.getLong("fixOffsetMs");
+            String time=o.getString("fixTime"),provider=o.getString("provider");
+            if(!Double.isFinite(lat)||!Double.isFinite(lon)||!Double.isFinite(accuracy)||lat< -90||lat>90||lon< -180||lon>180||accuracy<0||offset< -ScanFix.MAX_BEFORE_MS||offset>ScanFix.MAX_AFTER_MS)return null;
+            Instant.parse(time);
+            return new JSONObject().put("latitude",lat).put("longitude",lon).put("accuracyMeters",accuracy).put("fixTime",time).put("fixOffsetMs",offset).put("provider",provider);
+        }catch(Exception e){return null;}
+    }
+    void attachLocation(ScanFix fix,long scanElapsedMs,String unavailable){
+        scanLocation=null;
+        locationStatus=unavailable;
+        if(fix==null)return;
+        try{
+            scanLocation=new JSONObject().put("latitude",fix.latitude).put("longitude",fix.longitude)
+                .put("accuracyMeters",(double)fix.accuracy).put("fixTime",Instant.ofEpochMilli(fix.timeMs).toString())
+                .put("fixOffsetMs",fix.offsetMs(scanElapsedMs)).put("provider",fix.provider);
+            locationStatus="Captured";
+        }catch(Exception ignored){locationStatus="Unavailable";}
+    }
+    String locationSummary(){
+        if(scanLocation==null)return locationStatus;
+        return String.format(Locale.US,"Latitude: %.6f\nLongitude: %.6f\nAccuracy: ±%.1f m\nProvider: %s\nFix time: %s\nFix offset: %+.1f s from scan",
+            scanLocation.optDouble("latitude"),scanLocation.optDouble("longitude"),scanLocation.optDouble("accuracyMeters"),
+            scanLocation.optString("provider"),scanLocation.optString("fixTime"),scanLocation.optLong("fixOffsetMs")/1000.0);
     }
     static NdefRecord webRecord(JSONObject r,int depth) throws Exception {
         if(depth>24)throw new Exception("Too much record nesting");
@@ -83,6 +119,7 @@ final class TagSnapshot {
           .append("\nTag format: ").append(visible(ndefType)).append("\nTechnologies: ").append(tech.length==0?"Unavailable":String.join(", ",tech))
           .append("\nCapacity: ").append(maxBytes>=0?maxBytes+" bytes":"Unavailable").append("\nWritable: ").append(writable==null?"Unknown":writable?"Yes":"No")
           .append("\nNDEF message: ").append(ndef==null?"Unavailable / not formatted":ndef.length+" bytes").append("\nRecord count: ").append(records().length);
+        s.append("\n\nScan location (phone metadata):\n").append(locationSummary());
         int i=0; for(NdefRecord r:records()){
             s.append("\n\nRECORD ").append(++i).append("\nTNF: ").append(r.getTnf()).append("\nType: ").append(new String(r.getType(),StandardCharsets.UTF_8))
               .append("\nNDEF Record ID (hex): ").append(r.getId().length==0?"Not present":hex(r.getId()))
