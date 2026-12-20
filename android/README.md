@@ -1,0 +1,27 @@
+# ZAK NFC Tools — native Android, v0.1.0
+
+Standalone Java Android app (package com.zaksecurity.nfctools, min SDK 26, target SDK 35). The original GitHub Pages application is retained separately.
+
+## Features
+
+- Read the controller-reported hardware ID (UID), technology list and available NDEF metadata.
+- Save NDEF messages with ordered records and Android-serialized bytes, and display payloads in hex.
+- Local backups, SAF JSON export/import (including supported legacy web backups).
+- Restore only to blank writable formatted tags; optional explicit formatting of compatible unformatted tags; read-back verification of standard writes.
+- Compare two live scans or saved backups (hardware UID and NDEF bytes separately).
+- Foreground read-only NFC Forum Type 4 HCE test card using a saved NDEF message or synthetic demo.
+- Mock patrol check-ins and separate diagnostic JSON export.
+
+## Boundaries and validation
+
+This tool is for owned and authorized tags/test readers only. No production credential authentication or protected sectors are copied. Android does not allow an app to select the hardware UID it broadcasts. The original UID is stored only as metadata; the emulated UID is controller-assigned. HCE presents an ISO-DEP Type 4 app, not a Type 2 NTAG215 clone. The application stops HCE when paused, and HCE is never stored as an active session on disk. Some readers won't accept HCE. Web import reconstructs logical NDEF records; it may normalize the wire encoding. Native NDEF serialization is not a raw chip-memory image.
+
+The APK was compiled against the official Android API 35 platform and Build Tools 35.0.0 and signed with a private local test key. Signature and ZIP alignment verified. The pure Java protocol test covers application selection, capability file, exact payload reading, denied writes, out-of-range reads, malformed commands and deactivation. No physical phone or NFC reader was available for runtime testing.
+
+## Build
+
+Open the directory in Android Studio (AGP 8.7.3, compile SDK 35), then build a debug APK. Alternatively use the direct build script with API 35 platform and build-tools binaries, setting PLATFORM_JAR and BUILD_TOOLS; when javac is unavailable set ECJ_JAR to Eclipse compiler 3.38.0. Set KEYSTORE to the same private development signing keystore to install future versions as updates. Do not commit the signing keystore.
+
+For physical verification: install on an NFC-enabled phone, read and save a test tag, export its backup, write onto a blank tag you own and compare it with the original; start the HCE demo and read with a second compatible Type 4 reader. Confirm original hardware UID differs from the new or emulated UID.
+
+The native source is intentionally separate from the web app.
