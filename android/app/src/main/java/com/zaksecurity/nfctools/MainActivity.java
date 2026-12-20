@@ -1,0 +1,372 @@
+package com.zaksecurity.nfctools;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.*;
+import android.content.pm.PackageManager;
+import android.content.res.Configuration;
+import android.content.res.ColorStateList;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.nfc.*;
+import android.nfc.cardemulation.CardEmulation;
+import android.nfc.tech.*;
+import android.os.*;
+import android.provider.Settings;
+import android.util.AtomicFile;
+import android.view.*;
+import android.widget.*;
+import org.json.*;
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.*;
+import java.util.concurrent.atomic.AtomicReference;
+
+public class MainActivity extends Activity implements NfcAdapter.ReaderCallback {
+    final int BG=0xff111820, PANEL=0xff202b36, INSET=0xff16212b, TEXT=0xffe9f1f6, MUTED=0xffafc2d2, GREEN=0xff74e5b2, WARN=0xffffc978, BLUE=0xff9ac8ff;
+    final String[] tabs={"Scan","Backups","Write","Compare","Emulate","Patrol","Logs"};
+    final Handler handler=new Handler(Looper.getMainLooper());
+    final AtomicReference<Request> pending=new AtomicReference<>();
+    final List<TagSnapshot> backups=new ArrayList<>();
+    final List<JSONObject> diagnostics=new ArrayList<>();
+    final List<JSONObject> patrolLogs=new ArrayList<>();
+    final String[] sides={"A","B"};
+    final TagSnapshot[] compare={null,null};
+    NfcAdapter adapter;
+    LinearLayout body, root;
+    TextView statusView;
+    String status="Ready", tab="Scan";
+    TagSnapshot last=null, selected=null, writeSnapshot=null;
+    volatile boolean busy=false;
+    boolean resumed=false, emulating=false;
+    String storageError="";
+    String mockOfficer="", shiftSite="", shiftStarted="";
+    String exportData=null;
+    static final int PICK_IMPORT=61, SAVE_EXPORT=62;
+    static class Request {
+        final String kind; final TagSnapshot source; final boolean allowFormat;
+        Request(String k,TagSnapshot s,boolean f){kind=k;source=s;allowFormat=f;}
+    }
+    @Override public void onCreate(Bundle state){
+        super.onCreate(state);
+        adapter=NfcAdapter.getDefaultAdapter(this);
+        loadStore();
+        stopEmulation(false);
+        if(state!=null){tab=state.getString("tab","Scan");status=state.getString("status","Ready");}
+        render();
+        diag("START", "Android "+Build.VERSION.SDK_INT+"; NFC "+(adapter!=null)+"; HCE "+supportsHce());
+    }
+    @Override public void onSaveInstanceState(Bundle s){s.putString("tab",tab);s.putString("status",status);super.onSaveInstanceState(s);}
+    @Override public void onConfigurationChanged(Configuration c){super.onConfigurationChanged(c);render();}
+    @Override protected void onResume(){super.onResume();resumed=true;render();}
+    @Override protected void onPause(){
+        resumed=false;cancelScan(false);stopEmulation(false);super.onPause();
+    }
+    @Override protected void onDestroy(){handler.removeCallbacksAndMessages(null);super.onDestroy();}
+    boolean supportsHce(){return getPackageManager().hasSystemFeature(PackageManager.FEATURE_NFC_HOST_CARD_EMULATION);}
+    int dp(int n){return (int)(n*getResources().getDisplayMetrics().density+0.5f);}
+    GradientDrawable rounded(int color,int radius){GradientDrawable d=new GradientDrawable();d.setColor(color);d.setCornerRadius(dp(radius));return d;}
+    LinearLayout column(){LinearLayout l=new LinearLayout(this);l.setOrientation(LinearLayout.VERTICAL);return l;}
+    LinearLayout row(){LinearLayout l=new LinearLayout(this);l.setOrientation(LinearLayout.HORIZONTAL);return l;}
+    TextView label(String s, int size,int color){TextView t=new TextView(this);t.setText(s);t.setTextSize(size);t.setTextColor(color);t.setPadding(0,dp(4),0,dp(5));return t;}
+    void add(LinearLayout l,View v){l.addView(v,new LinearLayout.LayoutParams(-1,-2));}
+    void gap(LinearLayout l,int n){View v=new View(this);l.addView(v,new LinearLayout.LayoutParams(-1,dp(n)));}
+    void heading(LinearLayout l,String s){TextView t=label(s,22,TEXT);t.setTypeface(null,Typeface.BOLD);add(l,t);}
+    void note(LinearLayout l,String s){add(l,label(s,14,MUTED));}
+    void panelText(LinearLayout l,String s){TextView t=label(s,14,TEXT);t.setTextIsSelectable(true);t.setPadding(dp(12),dp(9),dp(12),dp(9));t.setBackground(rounded(INSET,10));add(l,t);}
+    Button btn(String s,Runnable action,boolean accent){
+        Button b=new Button(this);b.setText(s);b.setTextSize(14);b.setAllCaps(false);b.setMinHeight(dp(48));b.setMinimumHeight(dp(48));
+        b.setTextColor(accent?BG:TEXT); b.setBackgroundTintList(ColorStateList.valueOf(accent?GREEN:PANEL));b.setOnClickListener(v->action.run());return b;
+    }
+    void button(LinearLayout l,String s,Runnable action,boolean accent){add(l,btn(s,action,accent));}
+    EditText input(LinearLayout l,String hint,String initial,boolean multiline){
+        EditText e=new EditText(this);e.setTextColor(TEXT);e.setHintTextColor(MUTED);e.setHint(hint);e.setText(initial);e.setTextSize(15);e.setSingleLine(!multiline);
+        if(multiline)e.setMinLines(3); e.setPadding(dp(10),dp(7),dp(10),dp(7)); e.setBackground(rounded(INSET,8));add(l,e);gap(l,6);return e;
+    }
+    void setStatus(String s){status=s;if(statusView!=null)statusView.setText(s);}
+    void go(String t){if(busy){setStatus("Wait for the current NFC operation to complete.");return;}cancelScan(false);if(!"Emulate".equals(t))stopEmulation(false);tab=t;status="Ready";render();}
+    void render(){
+        root=column();root.setBackgroundColor(BG);root.setPadding(dp(14),dp(10),dp(14),dp(10));
+        if(Build.VERSION.SDK_INT>=30)root.setOnApplyWindowInsetsListener((v,i)->{android.graphics.Insets b=i.getInsets(WindowInsets.Type.systemBars());v.setPadding(dp(14)+b.left,dp(10)+b.top,dp(14)+b.right,dp(10)+b.bottom);return i;});
+        else root.setFitsSystemWindows(true);
+        TextView title=label("ZAK NFC Tools",24,TEXT);title.setTypeface(null,Typeface.BOLD);add(root,title);
+        note(root,"Native Android  •  v0.1.0  •  Offline");
+        LinearLayout nav=column();
+        for(int i=0;i<tabs.length;i+=4){
+            LinearLayout line=row();
+            for(int j=i;j<Math.min(i+4,tabs.length);j++){
+                String t=tabs[j];Button b=btn(t,()->go(t),t.equals(tab));b.setTextSize(11);b.setPadding(dp(2),0,dp(2),0);
+                line.addView(b,new LinearLayout.LayoutParams(0,dp(48),1));
+            }add(nav,line);
+        }add(root,nav);
+        statusView=label(status,14,GREEN);statusView.setPadding(dp(10),dp(8),dp(10),dp(8));statusView.setBackground(rounded(PANEL,8));add(root,statusView);
+        if(adapter==null)note(root,"No NFC adapter detected. Backups and comparisons still work.");
+        else if(!adapter.isEnabled())button(root,"Enable NFC in Settings",()->startActivity(new Intent(Settings.ACTION_NFC_SETTINGS)),true);
+        ScrollView sc=new ScrollView(this);sc.setFillViewport(false);body=column();body.setPadding(0,dp(12),0,dp(24));sc.addView(body,new ScrollView.LayoutParams(-1,-2));root.addView(sc,new LinearLayout.LayoutParams(-1,0,1));
+        switch(tab){case "Backups":backupsScreen();break;case "Write":writeScreen();break;case "Compare":compareScreen();break;case "Emulate":emulationScreen();break;case "Patrol":patrolScreen();break;case "Logs":logsScreen();break;default:scanScreen();}
+        setContentView(root);
+    }
+    void scanScreen(){
+        heading(body,"Read NFC tag");note(body,"Tap Scan, then hold one tag near the phone. Hardware ID (UID) is read from the NFC controller, not an NDEF record.");
+        button(body,"Scan tag",()->arm(new Request("scan",null,false)),true);button(body,"Cancel scan",()->cancelScan(true),false);
+        if(last!=null){gap(body,6);heading(body,TagSnapshot.visible(last.uid));note(body,"Hardware ID (UID)");panelText(body,last.summary());
+            button(body,"Save this tag as backup",()->savePrompt(last),true);
+            button(body,"Use as Tag A",()->{compare[0]=last;go("Compare");},false);
+            button(body,"Use as Tag B",()->{compare[1]=last;go("Compare");},false);
+        }
+        note(body,"Physical memory outside standard NDEF, protected sectors, passwords, and factory settings are not copied. A chip may expose a UID without exposing NDEF data.");
+    }
+    void backupsScreen(){
+        heading(body,"Saved NFC backups");note(body,"Backups stay on this phone. Export a JSON copy before uninstalling. Stored hardware UID is reference metadata.");
+        if(!storageError.isEmpty())panelText(body,storageError);
+        button(body,"Import backup JSON (native or web)",this::importFile,false);
+        button(body,"Scan original tag",()->{go("Scan");arm(new Request("scan",null,false));},true);
+        if(backups.isEmpty())note(body,"No saved backups.");
+        for(TagSnapshot t:backups){
+            button(body,(t==selected?"✓ ":"")+t.name+"\n"+TagSnapshot.visible(t.uid),()->{selected=t;render();},t==selected);
+        }
+        if(selected!=null&&backups.contains(selected)){
+            heading(body,selected.name);panelText(body,selected.summary());
+            button(body,"Restore NDEF to replacement",()->{writeSnapshot=selected;go("Write");},true);
+            button(body,"Export selected backup JSON",()->{try{exportFile(selected.toJson().toString(2),"zak-nfc-backup.json");}catch(Exception e){setStatus(e.getMessage());}},false);
+            button(body,"Compare as Tag A",()->{compare[0]=selected;go("Compare");},false);
+            button(body,"Compare as Tag B",()->{compare[1]=selected;go("Compare");},false);
+            button(body,"Delete selected backup",()->new AlertDialog.Builder(this).setTitle("Delete backup?").setMessage("This removes the local copy. Export it first if needed.").setNegativeButton("Cancel",null).setPositiveButton("Delete",(d,w)->{TagSnapshot old=selected;int i=backups.indexOf(old);backups.remove(old);if(persistBackups()){selected=null;setStatus("Backup deleted.");}else backups.add(i,old);render();}).show(),false);
+        }
+    }
+    void chooseBackup(String title,java.util.function.Consumer<TagSnapshot> accept){
+        if(backups.isEmpty()){setStatus("Scan and save a tag first.");return;}
+        String[] names=new String[backups.size()];for(int i=0;i<names.length;i++)names[i]=backups.get(i).name+" • "+TagSnapshot.visible(backups.get(i).uid);
+        new AlertDialog.Builder(this).setTitle(title).setItems(names,(d,i)->accept.accept(backups.get(i))).setNegativeButton("Cancel",null).show();
+    }
+    void savePrompt(TagSnapshot t){
+        if(t==null)return;EditText e=new EditText(this);e.setSingleLine(true);e.setText(t.name);e.setSelectAllOnFocus(true);
+        new AlertDialog.Builder(this).setTitle("Name this backup").setView(e).setNegativeButton("Cancel",null)
+          .setPositiveButton("Save",(d,w)->{String name=e.getText().toString().trim();saveSnapshot(t,name.isEmpty()?"NFC tag":name);}).show();
+    }
+    void saveSnapshot(TagSnapshot t,String name){
+        if(!storageError.isEmpty()){setStatus("Backup store cannot be modified until recovered.");return;}
+        if(backups.size()>=200){setStatus("Backup limit reached. Export and remove unused backups first.");return;}
+        TagSnapshot copy=new TagSnapshot(name.length()>100?name.substring(0,100):name,t.uid,t.captured,t.ndefType,t.tech,t.maxBytes,t.writable,t.ndef,t.origin);
+        backups.add(0,copy);if(persistBackups()){selected=copy;setStatus("Backup saved: "+copy.name);diag("BACKUP_SAVE","records="+copy.records().length+"; UID available="+!copy.uid.isEmpty());}else backups.remove(copy);
+        render();
+    }
+    void writeScreen(){
+        heading(body,"Write or restore NDEF");note(body,"Only blank, writable tags are accepted. The new tag retains its own hardware ID. Read back and compare after writing.");
+        button(body,"Choose saved backup",()->chooseBackup("Select source",s->{writeSnapshot=s;render();}),true);
+        if(writeSnapshot!=null){panelText(body,writeSnapshot.name+"\nSource Hardware ID (UID): "+TagSnapshot.visible(writeSnapshot.uid)+"\nNDEF: "+(writeSnapshot.ndef==null?"Unavailable":writeSnapshot.ndef.length+" bytes"));
+            button(body,"Write to blank formatted tag",()->startWrite(writeSnapshot,false),true);
+            button(body,"Format & write a new compatible unformatted tag",()->new AlertDialog.Builder(this).setTitle("Format and write?").setMessage("Use only a new blank tag you own. Formatting may change its existing data. Keep the original away.").setPositiveButton("Continue",(d,w)->startWrite(writeSnapshot,true)).setNegativeButton("Cancel",null).show(),false);
+            button(body,"Use source as Compare A",()->{compare[0]=writeSnapshot;go("Compare");},false);
+        }
+        button(body,"Cancel operation",()->cancelScan(true),false);
+        gap(body,12);heading(body,"Create test NDEF data");
+        Spinner kind=new Spinner(this);String[] kinds={"Plain text","URL","JSON (custom MIME)","Patrol checkpoint JSON"};ArrayAdapter<String> choices=new ArrayAdapter<>(this,android.R.layout.simple_spinner_dropdown_item,kinds);kind.setAdapter(choices);add(body,kind);
+        EditText text=input(body,"Text / URL / JSON / checkpoint ID","",true);
+        button(body,"Prepare test record",()->{
+            try{
+                String value=text.getText().toString();if(value.trim().isEmpty())throw new Exception("Enter data first.");
+                NdefRecord r;int k=kind.getSelectedItemPosition();
+                if(k==0)r=NdefRecord.createTextRecord("en",value);
+                else if(k==1){android.net.Uri uri=android.net.Uri.parse(value);if(uri.getScheme()==null)throw new Exception("Enter a full URL.");r=NdefRecord.createUri(uri);}
+                else if(k==2){new JSONObject(value);r=NdefRecord.createMime("application/json",value.getBytes(StandardCharsets.UTF_8));}
+                else {JSONObject o=new JSONObject().put("app","ZAK_PATROL_TEST").put("type","patrol_stop").put("tagId",value).put("version",1);r=NdefRecord.createMime("application/json",o.toString().getBytes(StandardCharsets.UTF_8));}
+                byte[] bytes=new NdefMessage(r).toByteArray();writeSnapshot=new TagSnapshot("Created test NDEF","",Instant.now().toString(),"NDEF",new String[0],-1,null,bytes,"Created test");setStatus("Prepared "+bytes.length+" NDEF bytes.");render();
+            }catch(Exception ex){setStatus("Cannot prepare: "+ex.getMessage());}
+        },false);
+    }
+    void startWrite(TagSnapshot s,boolean format){
+        if(s==null||s.ndef==null||s.records().length==0){setStatus("Selected tag contains no transferable NDEF message.");return;}
+        arm(new Request("write",s,format));
+    }
+    void compareScreen(){
+        heading(body,"Side-by-side comparison");note(body,"Hardware UID and NDEF contents are independent comparisons.");
+        LinearLayout controls=row();
+        for(int i=0;i<2;i++){final int n=i;LinearLayout c=column();c.setPadding(dp(4),0,dp(4),0);heading(c,"Tag "+sides[i]);button(c,"Scan",()->arm(new Request("compare"+n,null,false)),true);button(c,"Load backup",()->chooseBackup("Tag "+sides[n],t->{compare[n]=t;comparisonDiagnostic();render();}),false);controls.addView(c,new LinearLayout.LayoutParams(0,-2,1));}add(body,controls);
+        button(body,"Clear comparison",()->{if(busy)return;cancelScan(false);compare[0]=null;compare[1]=null;setStatus("Comparison cleared.");render();},false);
+        TagSnapshot a=compare[0],b=compare[1];
+        if(a!=null&&b!=null){
+            String uid=uidResult(a,b), data=dataResult(a,b);
+            panelText(body,"Hardware ID (UID): "+uid+"\nNDEF message: "+data+"\nMatching NDEF does not prove identical hardware.");
+        }else note(body,"Load or scan both tags to compare.");
+        compareRow("Field", "Tag A", "Tag B",false);
+        compareRow("Hardware ID (UID)",a==null?"—":TagSnapshot.visible(a.uid),b==null?"—":TagSnapshot.visible(b.uid),a!=null&&b!=null&&"Different".equals(uidResult(a,b)));
+        compareRow("Name",a==null?"—":a.name,b==null?"—":b.name,false);
+        compareRow("Tech / format",a==null?"—":a.ndefType,b==null?"—":b.ndefType,false);
+        compareRow("Capacity",a==null||a.maxBytes<0?"—":a.maxBytes+" bytes",b==null||b.maxBytes<0?"—":b.maxBytes+" bytes",a!=null&&b!=null&&a.maxBytes!=b.maxBytes);
+        compareRow("Writable",a==null||a.writable==null?"—":a.writable.toString(),b==null||b.writable==null?"—":b.writable.toString(),false);
+        compareRow("NDEF bytes",a==null||a.ndef==null?"—":""+a.ndef.length,b==null||b.ndef==null?"—":""+b.ndef.length,a!=null&&b!=null&&!Arrays.equals(a.ndef,b.ndef));
+        NdefRecord[] ar=a==null?new NdefRecord[0]:a.records(),br=b==null?new NdefRecord[0]:b.records();
+        compareRow("Record count",a==null?"—":""+ar.length,b==null?"—":""+br.length,a!=null&&b!=null&&ar.length!=br.length);
+        for(int i=0;i<Math.max(ar.length,br.length);i++){
+            NdefRecord x=i<ar.length?ar[i]:null,y=i<br.length?br[i]:null;
+            compareRow("Record "+(i+1),x==null?"—":"TNF "+x.getTnf(),y==null?"—":"TNF "+y.getTnf(),x==null||y==null||x.getTnf()!=y.getTnf());
+            compareRow("Record type",x==null?"—":new String(x.getType(),StandardCharsets.UTF_8),y==null?"—":new String(y.getType(),StandardCharsets.UTF_8),x==null||y==null||!Arrays.equals(x.getType(),y.getType()));
+            compareRow("NDEF Record ID",x==null?"—":TagSnapshot.hex(x.getId()),y==null?"—":TagSnapshot.hex(y.getId()),x==null||y==null||!Arrays.equals(x.getId(),y.getId()));
+            compareRow("Decoded",x==null?"—":TagSnapshot.preview(x),y==null?"—":TagSnapshot.preview(y),x==null||y==null||!Objects.equals(TagSnapshot.preview(x),TagSnapshot.preview(y)));
+            compareRow("Raw payload (hex)",x==null?"—":TagSnapshot.hex(x.getPayload()),y==null?"—":TagSnapshot.hex(y.getPayload()),x==null||y==null||!Arrays.equals(x.getPayload(),y.getPayload()));
+        }
+    }
+    void compareRow(String field,String a,String b,boolean different){
+        LinearLayout line=row();line.setPadding(dp(5),dp(3),dp(5),dp(3));line.setBackground(rounded(different?0xff483425:PANEL,5));
+        String[] arr={field,a,b};float[] widths={0.85f,1f,1f};
+        for(int i=0;i<3;i++){TextView t=label(arr[i],12,different&&i==0?WARN:TEXT);t.setPadding(dp(3),dp(5),dp(3),dp(5));t.setTextIsSelectable(i!=0);t.setBreakStrategy(0);line.addView(t,new LinearLayout.LayoutParams(0,-2,widths[i]));}add(body,line);gap(body,2);
+    }
+    static String uidResult(TagSnapshot a,TagSnapshot b){String u=TagSnapshot.norm(a.uid),v=TagSnapshot.norm(b.uid);return u.isEmpty()||v.isEmpty()?"Unavailable":u.equals(v)?"Match":"Different";}
+    static String dataResult(TagSnapshot a,TagSnapshot b){return a.ndef==null||b.ndef==null?"Unavailable":Arrays.equals(a.ndef,b.ndef)?"Exact byte match":"Different";}
+    void comparisonDiagnostic(){if(compare[0]!=null&&compare[1]!=null)diag("COMPARE","UID: "+uidResult(compare[0],compare[1])+"; NDEF: "+dataResult(compare[0],compare[1]));}
+    void emulationScreen(){
+        heading(body,"NFC emulation");note(body,"Read-only NFC Forum Type 4 (ISO-DEP) test mode. Android assigns its own RF UID. A saved tag UID cannot be transmitted as the hardware UID, and this does not impersonate an NTAG Type 2 chip.");
+        panelText(body,"HCE hardware support: "+(supportsHce()?"Available":"Unavailable")+"\nMode: "+(emulating?"ACTIVE — keep app visible and phone unlocked":"Stopped"));
+        if(emulating){button(body,"Stop emulation",()->{stopEmulation(true);render();},true);note(body,"Some readers require a specific tag type and will not read a Type 4 phone emulation. Use a second NFC reader or phone.");return;}
+        button(body,"Start demo test card",()->{
+            byte[] data=new NdefMessage(NdefRecord.createTextRecord("en","ZAK NFC TOOLS — DEMO TEST CARD")).toByteArray();
+            startEmulation(new TagSnapshot("Demo test card","",Instant.now().toString(),"Type 4",new String[0],-1,false,data,"Demo"));
+        },true);
+        button(body,"Emulate saved NDEF message",()->chooseBackup("Choose an authorized test tag",this::askEmulate),false);
+        note(body,"The emulated payload is readable NDEF only. No protected memory, access keys, factory UID, or credential authentication is emulated. For authorized bench testing, not identity or patrol-proof replacement.");
+    }
+    void askEmulate(TagSnapshot b){
+        if(b.ndef==null){setStatus("No readable NDEF message to emulate.");return;}
+        new AlertDialog.Builder(this).setTitle("Emulate NDEF test data?").setMessage("Selected: "+b.name+"\nSaved Hardware ID (UID): "+TagSnapshot.visible(b.uid)+"\nThe actual RF UID will be assigned by Android. Use only your own authorized test reader.").setNegativeButton("Cancel",null).setPositiveButton("Start",(d,w)->startEmulation(b)).show();
+    }
+    void startEmulation(TagSnapshot b){
+        if(busy){setStatus("Wait for the running NFC operation.");return;}
+        if(adapter==null||!adapter.isEnabled()||!supportsHce()){setStatus("NFC and host card emulation must be available and enabled.");return;}
+        if(b.ndef==null||b.ndef.length==0||b.ndef.length>NdefEmulationService.MAX_FILE-2){setStatus("NDEF unavailable or exceeds emulation capacity (8190 bytes).");return;}
+        cancelScan(false);
+        try{
+            NdefEmulationService.activate(b.ndef);
+            CardEmulation ce=CardEmulation.getInstance(adapter);
+            boolean preferred=ce.setPreferredService(this,new ComponentName(this,NdefEmulationService.class));
+            if(!preferred){stopEmulation(false);throw new Exception("Android could not select this HCE service. Check NFC settings and other payment/NFC apps.");}
+            emulating=true;setStatus("Emulation active: "+b.name+" • saved UID: "+TagSnapshot.visible(b.uid)+" (not transmitted)");diag("HCE_START","NDEF bytes="+b.ndef.length);render();
+        }catch(Exception ex){stopEmulation(false);setStatus("Emulation unavailable: "+ex.getMessage());}
+    }
+    void stopEmulation(boolean announce){
+        NdefEmulationService.deactivate();
+        if(emulating&&adapter!=null)try{CardEmulation.getInstance(adapter).unsetPreferredService(this);}catch(Exception ignored){}
+        if(emulating){diag("HCE_STOP","Stopped");emulating=false;}
+        if(announce)setStatus("NFC emulation stopped.");
+    }
+    void patrolScreen(){
+        heading(body,"Patrol test mode");note(body,"Mock login and locally recorded demo checkpoint scans only; not official timekeeping.");
+        EditText officer=input(body,"Test officer",mockOfficer,false);EditText site=input(body,"Test site",shiftSite,false);
+        button(body,"Clock in (test)",()->{mockOfficer=officer.getText().toString().trim();shiftSite=site.getText().toString().trim();if(mockOfficer.isEmpty()||shiftSite.isEmpty()){setStatus("Enter officer and site.");return;}shiftStarted=Instant.now().toString();patrolEvent("CLOCK_IN",null);setStatus("Test shift started.");render();},true);
+        button(body,"Scan test checkpoint",()->{if(shiftStarted.isEmpty()){setStatus("Clock in first.");return;}arm(new Request("patrol",null,false));},false);
+        button(body,"Clock out (test)",()->{if(!shiftStarted.isEmpty()){patrolEvent("CLOCK_OUT",null);shiftStarted="";setStatus("Test shift ended.");render();}},false);
+        note(body,shiftStarted.isEmpty()?"No test shift active":"Test shift: "+shiftSite+" • "+shiftStarted);
+        button(body,"Export test patrol logs",()->exportFile(new JSONArray(patrolLogs).toString(),"zak-nfc-patrol-test.json"),false);
+    }
+    void patrolEvent(String type,TagSnapshot tag){try{JSONObject o=new JSONObject().put("testOnly",true).put("event",type).put("time",Instant.now().toString()).put("officer",mockOfficer).put("site",shiftSite);if(tag!=null)o.put("hardwareUid",tag.uid).put("ndefRecords",tag.records().length);patrolLogs.add(0,o);if(patrolLogs.size()>200)patrolLogs.remove(patrolLogs.size()-1);
+        getSharedPreferences("patrol_test",MODE_PRIVATE).edit().putString("events",new JSONArray(patrolLogs).toString()).apply();
+        }catch(Exception ignored){}}
+    void logsScreen(){
+        heading(body,"Diagnostics");note(body,"Diagnostic events omit actual UIDs and NDEF payload contents. Patrol test logs are separate.");
+        panelText(body,"Android API "+Build.VERSION.SDK_INT+"\nNFC adapter: "+(adapter!=null)+"\nEnabled: "+(adapter!=null&&adapter.isEnabled())+"\nHCE: "+supportsHce()+"\nBackups: "+backups.size());
+        button(body,"Export diagnostics JSON",()->exportFile(new JSONArray(diagnostics).toString(),"zak-nfc-diagnostics.json"),true);
+        for(JSONObject j:diagnostics)panelText(body,j.optString("time")+" • "+j.optString("event")+"\n"+j.optString("detail"));
+        button(body,"Clear diagnostics",()->{diagnostics.clear();getSharedPreferences("diagnostics",MODE_PRIVATE).edit().remove("events").apply();render();},false);
+    }
+    void arm(Request r){
+        if(!resumed||busy){setStatus("Wait for the current operation.");return;}
+        if(adapter==null||!adapter.isEnabled()){setStatus("Enable NFC and retry.");return;}
+        stopEmulation(false);cancelScan(false);
+        pending.set(r);
+        String msg=r.kind.equals("write")?"Hold a blank replacement tag. Keep the original away.":r.kind.startsWith("compare")?"Hold Tag "+sides[Integer.parseInt(r.kind.substring(7))]+".":"Hold the tag against the back of your phone.";
+        setStatus(msg);
+        try {adapter.enableReaderMode(this,this,NfcAdapter.FLAG_READER_NFC_A|NfcAdapter.FLAG_READER_NFC_B|NfcAdapter.FLAG_READER_NFC_F|NfcAdapter.FLAG_READER_NFC_V|NfcAdapter.FLAG_READER_NFC_BARCODE,null);
+            handler.postDelayed(()->{if(pending.compareAndSet(r,null)){disableReader();setStatus("Scan timed out after 30 seconds.");diag("TIMEOUT",r.kind);}},30000);
+        } catch(Exception ex){pending.set(null);setStatus("Could not activate reader: "+ex.getMessage());}
+    }
+    void disableReader(){if(adapter!=null)try{adapter.disableReaderMode(this);}catch(Exception ignored){}}
+    void cancelScan(boolean announce){Request p=pending.getAndSet(null);if(!busy)disableReader();if(announce)setStatus(busy?"Operation already in progress; hold tag until it finishes.":p==null?"No active scan.":"Scan cancelled.");}
+    @Override public void onTagDiscovered(Tag tag){
+        Request request=pending.getAndSet(null);if(request==null)return;
+        busy=true;
+        TagSnapshot captured=null;String result=null,error=null;
+        try{
+            if(request.kind.equals("write")){boolean verified=writeTag(tag,request.source,request.allowFormat);result=verified?"Write complete. Read-back matched source NDEF bytes. Scan again to compare hardware IDs.":"Format/write completed; not yet verified. Re-scan the replacement and compare.";}
+            else {captured=readTag(tag);result="Read complete. Hardware ID: "+TagSnapshot.visible(captured.uid);}
+        }catch(Exception e){error=e.getClass().getSimpleName()+": "+(e.getMessage()==null?"NFC operation failed":e.getMessage());}
+        final TagSnapshot c=captured;final String success=result,fail=error;
+        runOnUiThread(()->{
+            busy=false;disableReader();
+            if(fail!=null){setStatus("Failed: "+fail);diag("NFC_ERROR",request.kind+"; "+fail.split(":")[0]);return;}
+            setStatus(success);
+            if(c!=null){
+                if(request.kind.startsWith("compare")){int idx=Integer.parseInt(request.kind.substring(7));compare[idx]=c;comparisonDiagnostic();}
+                else {last=c;if(request.kind.equals("patrol")){patrolEvent("CHECKPOINT_SCAN",c);setStatus("Demo checkpoint logged. "+success);}}
+                diag("NFC_READ","records="+c.records().length+"; UID available="+!c.uid.isEmpty());
+            } else {diag("NFC_WRITE",success.startsWith("Write complete")?"NDEF verified":"Format/write; re-scan required");compare[0]=request.source;}
+            render();
+        });
+    }
+    TagSnapshot readTag(Tag tag) throws Exception {
+        String uid=tag.getId()==null?"":TagSnapshot.hex(tag.getId());String[] tech=tag.getTechList();
+        Ndef n=Ndef.get(tag);byte[] data=null;String type=NdefFormatable.get(tag)!=null?"NDEF-formattable":"Non-NDEF / unavailable";int cap=-1;Boolean writable=null;
+        if(n!=null){try{type=n.getType();cap=n.getMaxSize();writable=n.isWritable();n.connect();NdefMessage m=n.getNdefMessage();if(m!=null)data=m.toByteArray();}catch(Exception ex){type="NDEF read failed ("+ex.getClass().getSimpleName()+"); UID only";}finally{try{n.close();}catch(Exception ignored){}}}
+        return new TagSnapshot("NFC tag "+TagSnapshot.visible(uid),uid,Instant.now().toString(),type,tech,cap,writable,data,"Native scan");
+    }
+    boolean writeTag(Tag tag,TagSnapshot source,boolean allowFormat) throws Exception {
+        String uid=TagSnapshot.norm(TagSnapshot.hex(tag.getId()));
+        if(!TagSnapshot.norm(source.uid).isEmpty()&&uid.equals(TagSnapshot.norm(source.uid)))throw new Exception("Original hardware UID detected. Remove the original and use a replacement.");
+        NdefMessage message=new NdefMessage(source.ndef);Ndef n=Ndef.get(tag);
+        if(n!=null){
+            n.connect();try{
+                NdefMessage existing=n.getNdefMessage();
+                if(existing!=null)for(NdefRecord r:existing.getRecords())if(r.getTnf()!=NdefRecord.TNF_EMPTY)throw new Exception("Destination already contains NDEF records. Use a blank tag.");
+                if(!n.isWritable())throw new Exception("Destination is read-only.");
+                if(source.ndef.length>n.getMaxSize())throw new Exception("Destination capacity is too small.");
+                n.writeNdefMessage(message);NdefMessage reread=n.getNdefMessage();
+                if(reread==null||!Arrays.equals(reread.toByteArray(),source.ndef))throw new Exception("Write was attempted but read-back differs. Inspect destination before retrying.");
+            }finally{n.close();}return true;
+        }
+        NdefFormatable f=NdefFormatable.get(tag);
+        if(!allowFormat||f==null)throw new Exception("Tag is not a compatible formatted, writable NDEF tag.");
+        f.connect();try{f.format(message);}finally{f.close();}
+        // Android may not expose a new Ndef technology handle until rediscovery.
+        return false;
+    }
+    void diag(String event,String detail){
+        try{JSONObject j=new JSONObject().put("time",Instant.now().toString()).put("event",event).put("detail",detail);diagnostics.add(0,j);if(diagnostics.size()>150)diagnostics.remove(diagnostics.size()-1);getSharedPreferences("diagnostics",MODE_PRIVATE).edit().putString("events",new JSONArray(diagnostics).toString()).apply();}catch(Exception ignored){}
+    }
+    AtomicFile backupFile(){return new AtomicFile(new File(getFilesDir(),"nfc_backups.json"));}
+    void loadStore(){
+        try{
+            AtomicFile f=backupFile();
+            if(f.getBaseFile().exists()){
+                JSONArray list=new JSONArray(new String(f.readFully(),StandardCharsets.UTF_8));for(int i=0;i<list.length();i++)backups.add(TagSnapshot.fromJson(list.getJSONObject(i)));if(!backups.isEmpty())selected=backups.get(0);
+            }
+        }catch(Exception e){storageError="Backup storage could not be read. Existing file retained; export/recover before modifying.";backups.clear();}
+        try{JSONArray d=new JSONArray(getSharedPreferences("diagnostics",MODE_PRIVATE).getString("events","[]"));for(int i=0;i<d.length();i++)diagnostics.add(d.getJSONObject(i));}catch(Exception ignored){}
+        try{JSONArray p=new JSONArray(getSharedPreferences("patrol_test",MODE_PRIVATE).getString("events","[]"));for(int i=0;i<p.length();i++)patrolLogs.add(p.getJSONObject(i));}catch(Exception ignored){}
+    }
+    boolean persistBackups(){
+        if(!storageError.isEmpty()){setStatus(storageError);return false;}
+        AtomicFile f=backupFile();FileOutputStream out=null;
+        try{JSONArray arr=new JSONArray();for(TagSnapshot b:backups)arr.put(b.toJson());out=f.startWrite();out.write(arr.toString().getBytes(StandardCharsets.UTF_8));f.finishWrite(out);return true;}
+        catch(Exception e){if(out!=null)f.failWrite(out);setStatus("Could not save backup; previous storage retained.");return false;}
+    }
+    void importFile(){
+        Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT);i.addCategory(Intent.CATEGORY_OPENABLE);i.setType("application/json");startActivityForResult(i,PICK_IMPORT);
+    }
+    void exportFile(String data,String name){
+        exportData=data;Intent i=new Intent(Intent.ACTION_CREATE_DOCUMENT);i.addCategory(Intent.CATEGORY_OPENABLE);i.setType("application/json");i.putExtra(Intent.EXTRA_TITLE,name);startActivityForResult(i,SAVE_EXPORT);
+    }
+    @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);
+        if(result!=RESULT_OK||data==null||data.getData()==null){exportData=null;return;}
+        try{
+            if(request==PICK_IMPORT){
+                try(InputStream in=getContentResolver().openInputStream(data.getData());ByteArrayOutputStream out=new ByteArrayOutputStream()){
+                    if(in==null)throw new IOException("No file data");byte[] buf=new byte[8192];int len;while((len=in.read(buf))!=-1){if(out.size()+len>1024*1024)throw new IOException("Backup exceeds 1 MB");out.write(buf,0,len);}
+                    TagSnapshot t=TagSnapshot.fromJson(new JSONObject(new String(out.toByteArray(),StandardCharsets.UTF_8)));saveSnapshot(t,t.name);
+                }
+            }else if(request==SAVE_EXPORT&&exportData!=null){
+                try(OutputStream out=getContentResolver().openOutputStream(data.getData())){if(out==null)throw new IOException("No output stream");out.write(exportData.getBytes(StandardCharsets.UTF_8));}setStatus("Export saved.");
+            }
+        }catch(Exception e){setStatus("File operation failed: "+e.getMessage());}
+        finally{exportData=null;}
+    }
+}
