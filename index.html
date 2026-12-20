@@ -120,6 +120,22 @@
       color: #fff;
     }
     .hidden { display: none; }
+    .compareControls { grid-template-columns: minmax(0,1fr) minmax(0,1fr); }
+    .compareControls .subcard { min-width: 0; padding: 9px; }
+    .compareControls button { font-size: 14px; }
+    .compareControls select { font-size: 14px; }
+    .compareTable { width: 100%; border-collapse: collapse; table-layout: fixed; margin: 12px 0; font-size: 13px; }
+    .compareTable th, .compareTable td { padding: 9px 6px; border: 1px solid var(--border); text-align: left; vertical-align: top; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; }
+    .compareTable th:first-child { width: 29%; }
+    .compareTable thead th { background: var(--card2); }
+    .compareTable tbody tr:nth-child(even) { background: var(--card2); }
+    .compareTable tr.compareMatch th { color: var(--green); }
+    .compareTable tr.compareDifference th { color: var(--yellow); }
+    .compareTable tr.compareDifference td { background: #3b2920; }
+    .compareRawGrid { grid-template-columns: minmax(0,1fr) minmax(0,1fr); }
+    .compareRaw { max-height: 320px; overflow: auto; font-size: 11px; margin: 0; }
+    #compareSummary { margin-top: 8px; }
+    #compareStatus { margin-top: 8px; }
     #backupRaw { max-height: 300px; overflow: auto; font-size: 12px; }
     details summary { color: var(--muted); padding: 10px 0; cursor: pointer; }
     .logItem {
@@ -162,6 +178,7 @@
     <button onclick="showSection('scanSec')">Scan</button>
     <button onclick="showSection('writeSec')">Write</button>
     <button onclick="showSection('backupSec')">Backup/Restore</button>
+    <button onclick="showSection('compareSec')">Compare Tags</button>
     <button onclick="showSection('loginSec')">Login/Shift</button>
     <button onclick="showSection('logsSec')">Logs</button>
     <button onclick="showSection('toolsSec')">Tools</button>
@@ -171,6 +188,7 @@
   <section id="scanSec" class="card">
     <h2>1. NFC Scan / Read</h2>
     <div id="support" class="status">Checking support...</div>
+    <div class="small">Hardware ID (UID) is the serial number reported by the chip. It is different from a programmable tag ID or NDEF record ID.</div>
     <button class="btn-green" onclick="startScanOnly()">Start NFC Scan</button>
     <div id="scanStatus" class="status">No scan yet.</div>
   </section>
@@ -245,7 +263,7 @@
 
   <section id="backupSec" class="card hidden">
     <h2>NFC Backup &amp; Restore</h2>
-    <div class="small">Back up tags you own or are authorized to manage. Copies all NDEF records exposed by the browser, including their raw payload bytes, metadata and original UID. Factory UID, chip memory, passwords and lock bits are not writable through Web NFC.</div>
+    <div class="small">Back up tags you own or are authorized to manage. Copies all NDEF records exposed by the browser, including their raw payload bytes, metadata and original Hardware ID (UID). Factory Hardware ID (UID), chip memory, passwords and lock bits are not writable through Web NFC.</div>
     <div class="subcard">
       <h3>1. Capture original</h3>
       <label for="backupName">Backup name (optional)</label>
@@ -271,10 +289,49 @@
       <div class="small">Remove the original tag. Use a blank, writable tag with sufficient capacity. Existing NDEF data will not be overwritten in this mode.</div>
       <button class="btn-blue" onclick="restoreBackup()">Write Selected Backup to Blank Tag</button>
       <button class="btn-yellow" onclick="verifyBackup()">Scan Replacement &amp; Verify</button>
-      <div class="small">After writing, remove the new tag, then tap Verify and present the replacement again. Its UID will be shown separately; the recorded checkpoint ID stays in the copied NDEF data.</div>
+      <div class="small">After writing, remove the new tag, then tap Verify and present the replacement again. Its Hardware ID (UID) will be shown separately; the recorded checkpoint ID stays in the copied NDEF data.</div>
     </div>
     <button class="btn-gray" onclick="cancelBackupOperation()">Cancel NFC Operation</button>
     <div id="backupStatus" class="status" role="status" aria-live="polite">Ready.</div>
+  </section>
+
+  <section id="compareSec" class="card hidden">
+    <h2>Compare Two NFC Tags</h2>
+    <div class="small">Scan each tag separately or choose a saved backup. The Hardware ID (UID) is compared independently from NDEF data. Matching data does not mean the hardware IDs match.</div>
+    <div class="row compareControls">
+      <div class="subcard">
+        <h3>Tag A</h3>
+        <button class="btn-green" onclick="scanCompareTag('A')">Scan Tag A</button>
+        <label for="compareBackupA">Or select a saved backup</label>
+        <select id="compareBackupA"></select>
+        <button class="btn-gray" onclick="loadCompareBackup('A')">Load A</button>
+      </div>
+      <div class="subcard">
+        <h3>Tag B</h3>
+        <button class="btn-green" onclick="scanCompareTag('B')">Scan Tag B</button>
+        <label for="compareBackupB">Or select a saved backup</label>
+        <select id="compareBackupB"></select>
+        <button class="btn-gray" onclick="loadCompareBackup('B')">Load B</button>
+      </div>
+    </div>
+    <div class="row">
+      <button class="btn-gray" onclick="cancelBackupOperation()">Cancel Scan</button>
+      <button class="btn-gray" onclick="clearComparison()">Clear Comparison</button>
+    </div>
+    <div id="compareStatus" class="status" role="status" aria-live="polite">Scan Tag A or load a backup first.</div>
+    <div id="compareSummary" class="status" aria-live="polite">Waiting for tags.</div>
+    <table class="compareTable" aria-label="Side-by-side NFC tag comparison">
+      <thead><tr><th scope="col">Field</th><th scope="col">Tag A</th><th scope="col">Tag B</th></tr></thead>
+      <tbody id="compareRows"></tbody>
+    </table>
+    <details>
+      <summary>Full captured data (Base64)</summary>
+      <div class="row compareRawGrid">
+        <div><h3>Tag A</h3><pre id="compareRawA" class="status compareRaw"></pre></div>
+        <div><h3>Tag B</h3><pre id="compareRawB" class="status compareRaw"></pre></div>
+      </div>
+    </details>
+    <div class="small">The browser does not expose all physical chip memory, protected sectors, lock bits or the chip model. A missing hardware ID is shown as unavailable, not guessed.</div>
   </section>
 
   <section id="loginSec" class="card hidden">
@@ -491,7 +548,7 @@ function renderBackups() {
     for (const b of backups) {
       const option = document.createElement("option");
       option.value = b.id;
-      option.textContent = b.name + " • " + (b.sourceUid || "UID unavailable") + " • " + b.records.length + " records";
+      option.textContent = b.name + " • " + (b.sourceUid || "Hardware ID unavailable") + " • " + b.records.length + " records";
       select.appendChild(option);
     }
     select.value = backupSelectedId;
@@ -503,13 +560,13 @@ function renderBackups() {
     }
     const lines = [
       "Name: " + b.name, "Captured: " + new Date(b.capturedAt).toLocaleString(),
-      "Original UID: " + (b.sourceUid || "Not supplied by browser"),
+      "Original Hardware ID (UID): " + (b.sourceUid || "Not supplied by browser"),
       "Record count: " + b.records.length,
       "Exposed payload bytes: " + b.records.reduce((n,r) => n + base64ToBytes(r.payloadBase64).length,0)
     ];
     b.records.forEach((r,i) => {
       lines.push("\nRecord " + (i+1) + ": " + r.recordType);
-      if (r.id !== null) lines.push("ID: " + r.id);
+      if (r.id !== null) lines.push("NDEF Record ID: " + r.id);
       if (r.mediaType !== null) lines.push("MIME: " + r.mediaType);
       if (r.lang !== null) lines.push("Language: " + r.lang);
       if (r.encoding !== null) lines.push("Encoding: " + r.encoding);
@@ -533,19 +590,19 @@ function cancelBackupOperation(announce = true) {
     backupOperation = null;
     clearTimeout(op.timer);
     op.controller.abort();
-    if (announce) backupStatus("Cancelled. No further tag operation is active.");
-  } else if (announce) backupStatus("No NFC operation is active.");
+    if (announce) op.report("Cancelled. No further tag operation is active.");
+  } else if (announce) ($("compareSec").classList.contains("hidden") ? backupStatus : compareStatus)("No NFC operation is active.");
 }
-function beginBackupOperation() {
+function beginBackupOperation(report = backupStatus) {
   stopLegacyNfc();
   cancelBackupOperation(false);
   if (!("NDEFReader" in window)) throw new Error("Web NFC unavailable. Open this HTTPS page in Chrome on an NFC-enabled Android phone.");
-  const op = { controller: new AbortController(), timer: null };
+  const op = { controller: new AbortController(), timer: null, report };
   backupOperation = op;
   op.timer = setTimeout(() => {
     if (backupOperation === op) {
       cancelBackupOperation(false);
-      backupStatus("Timed out after 30 seconds. Try again.");
+      op.report("Timed out after 30 seconds. Try again.");
     }
   }, 30000);
   return op;
@@ -555,22 +612,22 @@ function finishBackupOperation(op) {
   cancelBackupOperation(false);
   return true;
 }
-async function readBackupTag(message, onRead) {
+async function readBackupTag(message, onRead, report = backupStatus) {
   let op;
   try {
-    op = beginBackupOperation();
+    op = beginBackupOperation(report);
     const reader = new NDEFReader();
     reader.onreadingerror = () => {
-      if (backupOperation === op) backupStatus("Could not read this tag. Reposition it or try a compatible NDEF tag.");
+      if (backupOperation === op) report("Could not read this tag. Reposition it or try a compatible NDEF tag.");
     };
     reader.onreading = event => {
       if (!finishBackupOperation(op)) return;
-      try { onRead(event); } catch (e) { backupStatus("Read completed, but operation failed: " + e.message); }
+      try { onRead(event); } catch (e) { report("Read completed, but operation failed: " + e.message); }
     };
-    backupStatus(message + "\nHold one tag against the back of your phone.");
+    report(message + "\nHold one tag against the back of your phone.");
     await reader.scan({ signal: op.controller.signal });
   } catch(error) {
-    if (!op || finishBackupOperation(op)) backupStatus("Scan failed: " + error.message);
+    if (!op || finishBackupOperation(op)) report("Scan failed: " + error.message);
   }
 }
 function captureBackup() {
@@ -580,7 +637,7 @@ function captureBackup() {
       capturedAt: isoNow(), sourceUid: event.serialNumber || "", records: captureNdefMessage(event)
     });
     $("backupName").value = "";
-    backupStatus("Backup saved.\nOriginal UID: " + (b.sourceUid || "Unavailable") + "\nRecords: " + b.records.length + "\nRemove the original before writing a new tag.");
+    backupStatus("Backup saved.\nOriginal Hardware ID (UID): " + (b.sourceUid || "Unavailable") + "\nRecords: " + b.records.length + "\nRemove the original before writing a new tag.");
     addLog("NFC_BACKUP_SAVED", { recordCount: b.records.length, uidAvailable: !!b.sourceUid });
   });
 }
@@ -654,16 +711,193 @@ function verifyBackup() {
     const matches = JSON.stringify(observed) === JSON.stringify(b.records);
     const sameUid = !!uid && !!b.sourceUid && uid.toLowerCase() === b.sourceUid.toLowerCase();
     const distinctUid = !!uid && !!b.sourceUid && !sameUid;
-    const heading = sameUid ? "Original UID scanned. Scan the replacement instead."
+    const heading = sameUid ? "Original Hardware ID (UID) scanned. Scan the replacement instead."
       : matches ? (distinctUid ? "VERIFIED: all exposed NDEF records match." : "NDEF records match; distinct hardware UID could not be confirmed.")
       : "NOT VERIFIED: NDEF records differ. Browser normalization or incomplete data may cause differences.";
-    backupStatus(heading + "\nSource UID: " + (b.sourceUid || "Unavailable") +
-      "\nScanned UID: " + (uid || "Unavailable") + "\nExpected records: " + b.records.length +
+    backupStatus(heading + "\nSource Hardware ID (UID): " + (b.sourceUid || "Unavailable") +
+      "\nScanned Hardware ID (UID): " + (uid || "Unavailable") + "\nExpected records: " + b.records.length +
       "\nRead records: " + observed.length);
       addLog("NFC_BACKUP_VERIFY", { recordsMatch: matches, sameUid, distinctUid, recordCount: observed.length });
   });
 }
 
+
+
+const compareTags = { A: null, B: null };
+
+function compareStatus(message) {
+  $("compareStatus").textContent = message;
+}
+function uidKey(uid) {
+  if (!uid || typeof uid !== "string") return "";
+  const s = uid.trim();
+  if (/^[0-9a-f]+$/i.test(s)) return s.toLowerCase();
+  if (/^[0-9a-f]{2}(?::[0-9a-f]{2})+$/i.test(s) || /^[0-9a-f]{2}(?:-[0-9a-f]{2})+$/i.test(s)) {
+    return s.replace(/[:-]/g, "").toLowerCase();
+  }
+  return s.toLowerCase();
+}
+function compareResult(a, b) {
+  if (!a || !b) return null;
+  const uidA = uidKey(a.sourceUid), uidB = uidKey(b.sourceUid);
+  return {
+    hardware: uidA && uidB ? (uidA === uidB ? "match" : "different") : "unavailable",
+    dataMatches: JSON.stringify(a.records) === JSON.stringify(b.records),
+    recordsA: a.records.length, recordsB: b.records.length
+  };
+}
+function refreshCompareBackups() {
+  try {
+    const backups = loadBackups();
+    for (const side of ["A", "B"]) {
+      const select = $("compareBackup" + side);
+      const previous = select.value;
+      select.textContent = "";
+      const empty = document.createElement("option");
+      empty.value = "";
+      empty.textContent = "Choose backup";
+      select.appendChild(empty);
+      for (const b of backups) {
+        const option = document.createElement("option");
+        option.value = b.id;
+        option.textContent = b.name + " • " + (b.sourceUid || "Hardware ID unavailable");
+        select.appendChild(option);
+      }
+      select.value = backups.some(b => b.id === previous) ? previous : "";
+    }
+  } catch (e) { compareStatus("Could not load backups: " + e.message); }
+}
+function setCompareTag(side, snapshot, source) {
+  if (side !== "A" && side !== "B") return;
+  const b = normalizeBackup(snapshot);
+  compareTags[side] = b;
+  renderComparison();
+  compareStatus("Tag " + side + " loaded from " + source + ". " +
+    (compareTags.A && compareTags.B ? "Comparison ready." : "Remove this tag and scan or load the other."));
+  const result = compareResult(compareTags.A, compareTags.B);
+  if (result) {
+    addLog("NFC_COMPARE", {
+      hardwareIdComparison: result.hardware,
+      ndefRecordsMatch: result.dataMatches,
+      recordsA: result.recordsA, recordsB: result.recordsB
+    });
+  }
+}
+function scanCompareTag(side) {
+  if (side !== "A" && side !== "B") return;
+  readBackupTag("Waiting for Tag " + side + ".", event => {
+    setCompareTag(side, {
+      format: "zak-ndef-backup", version: 1, name: "Scanned Tag " + side,
+      capturedAt: isoNow(), sourceUid: event.serialNumber || "",
+      records: captureNdefMessage(event)
+    }, "NFC scan");
+  }, compareStatus);
+}
+function loadCompareBackup(side) {
+  if (side !== "A" && side !== "B") return;
+  if (backupOperation) cancelBackupOperation(false);
+  try {
+    const backup = loadBackups().find(b => b.id === $("compareBackup" + side).value);
+    if (!backup) throw new Error("Choose a saved backup for Tag " + side + " first.");
+    setCompareTag(side, backup, "saved backup");
+  } catch (e) { compareStatus("Load failed: " + e.message); }
+}
+function clearComparison() {
+  if (backupOperation) cancelBackupOperation(false);
+  compareTags.A = null;
+  compareTags.B = null;
+  $("compareBackupA").value = "";
+  $("compareBackupB").value = "";
+  renderComparison();
+  compareStatus("Comparison cleared. Scan or load a tag.");
+}
+function payloadHex(record) {
+  if (!record || record.payloadBase64 === null) return null;
+  return Array.from(base64ToBytes(record.payloadBase64), b => b.toString(16).padStart(2, "0").toUpperCase()).join(" ");
+}
+function recordTextPreview(r) {
+  if (!r || r.payloadBase64 === null) return null;
+  if (["text","url","absolute-url"].includes(r.recordType) ||
+      (r.mediaType && (/^text\//.test(r.mediaType) || r.mediaType.includes("json")))) {
+    try { return new TextDecoder(r.encoding || "utf-8").decode(base64ToBytes(r.payloadBase64)); }
+    catch(e) { return "[Text decoding unavailable]"; }
+  }
+  return null;
+}
+function checkpointId(record) {
+  if (!record || !record.mediaType || !record.mediaType.includes("json")) return null;
+  try {
+    const parsed = JSON.parse(recordTextPreview(record));
+    return typeof parsed?.tagId === "string" ? parsed.tagId : null;
+  } catch(e) { return null; }
+}
+function addCompareRow(label, a, b, providedA, providedB, equal, compare = true) {
+  const tr = document.createElement("tr");
+  const th = document.createElement("th");
+  th.scope = "row";
+  th.textContent = label;
+  tr.appendChild(th);
+  for (const [value, provided] of [[a, providedA], [b, providedB]]) {
+    const td = document.createElement("td");
+    td.textContent = !provided ? "—" : value === null || value === undefined ? "Not present" : value === "" ? "(Empty)" : String(value);
+    tr.appendChild(td);
+  }
+  if (providedA && providedB && compare) {
+    tr.classList.add(equal ? "compareMatch" : "compareDifference");
+    th.textContent = (equal ? "✓ " : "≠ ") + label;
+  } else if (compare && compareTags.A && compareTags.B && providedA !== providedB) {
+    tr.classList.add("compareDifference");
+    th.textContent = "≠ " + label;
+  }
+  $("compareRows").appendChild(tr);
+}
+function compareRecordRows(recordsA, recordsB, prefix = "Record ") {
+  const length = Math.max(recordsA.length, recordsB.length);
+  for (let i = 0; i < length; i++) {
+    const a = recordsA[i], b = recordsB[i], label = prefix + (i + 1);
+    const hasA = !!a, hasB = !!b;
+    const row = (name, x, y) => addCompareRow(label + " · " + name, x, y, hasA, hasB, x === y);
+    row("Type", a?.recordType, b?.recordType);
+    row("NDEF Record ID", a?.id, b?.id);
+    row("MIME type", a?.mediaType, b?.mediaType);
+    row("Encoding", a?.encoding, b?.encoding);
+    row("Language", a?.lang, b?.lang);
+    row("Payload bytes", a?.payloadBase64 == null ? null : base64ToBytes(a.payloadBase64).length,
+      b?.payloadBase64 == null ? null : base64ToBytes(b.payloadBase64).length);
+    const customA = checkpointId(a), customB = checkpointId(b);
+    if (customA !== null || customB !== null) row("Custom Tag ID", customA, customB);
+    const textA = recordTextPreview(a), textB = recordTextPreview(b);
+    if (textA !== null || textB !== null) row("Decoded data", textA, textB);
+    row("Payload (hex)", payloadHex(a), payloadHex(b));
+    // Only browser-exposed nested records can be compared; their availability is also significant.
+    if (a?.nested != null || b?.nested != null) {
+      row("Nested record count", a?.nested == null ? null : a.nested.length, b?.nested == null ? null : b.nested.length);
+      compareRecordRows(a?.nested || [], b?.nested || [], label + ".");
+    }
+  }
+}
+function renderComparison() {
+  const a = compareTags.A, b = compareTags.B;
+  const result = compareResult(a,b);
+  $("compareRows").textContent = "";
+  $("compareRawA").textContent = a ? JSON.stringify(a, null, 2) : "No tag loaded.";
+  $("compareRawB").textContent = b ? JSON.stringify(b, null, 2) : "No tag loaded.";
+  if (!result) {
+    $("compareSummary").textContent = a || b ? "One tag loaded. Load the other to compare." : "Waiting for tags.";
+  } else {
+    const hardware = result.hardware === "match" ? "MATCH" : result.hardware === "different" ? "DIFFERENT" : "UNAVAILABLE";
+    $("compareSummary").textContent =
+      "Hardware ID (UID): " + hardware + "\nNDEF data: " +
+      (result.dataMatches ? "MATCH — all browser-exposed records agree" : "DIFFERENT — see highlighted fields") +
+      "\n✓ Match   ≠ Difference" +
+      (result.hardware === "match" ? "\nIdentical UID alone does not prove two physical tags are the same." : "");
+  }
+  addCompareRow("Source", a?.name, b?.name, !!a, !!b, false, false);
+  addCompareRow("Captured", a ? new Date(a.capturedAt).toLocaleString() : null, b ? new Date(b.capturedAt).toLocaleString() : null, !!a, !!b, false, false);
+  addCompareRow("Hardware ID (UID)", a?.sourceUid || "Unavailable", b?.sourceUid || "Unavailable", !!a, !!b, result?.hardware === "match", result?.hardware !== "unavailable");
+  addCompareRow("NDEF record count", a?.records.length, b?.records.length, !!a, !!b, a?.records.length === b?.records.length);
+  compareRecordRows(a?.records || [], b?.records || []);
+}
 
 function $(id) { return document.getElementById(id); }
 function now() { return new Date().toLocaleString(); }
@@ -672,9 +906,10 @@ function isoNow() { return new Date().toISOString(); }
 function showSection(id) {
   stopLegacyNfc();
   if (backupOperation) cancelBackupOperation();
-  ["scanSec","writeSec","backupSec","loginSec","logsSec","toolsSec","helpSec"].forEach(x => $(x).classList.add("hidden"));
+  ["scanSec","writeSec","backupSec","compareSec","loginSec","logsSec","toolsSec","helpSec"].forEach(x => $(x).classList.add("hidden"));
   $(id).classList.remove("hidden");
   if (id === "backupSec") renderBackups();
+  if (id === "compareSec") { refreshCompareBackups(); renderComparison(); }
   renderState();
 }
 
@@ -711,13 +946,14 @@ function decodeRecord(record) {
 function describeNfcEvent(event) {
   let dataPieces = [];
   let output = "Time: " + now() + "\n";
-  output += "Browser Serial Number: " + (event.serialNumber || "Not provided") + "\n\n";
+  output += "Hardware ID (UID): " + (event.serialNumber || "Not provided") + "\n\n";
 
   event.message.records.forEach((record, index) => {
     const data = decodeRecord(record);
     dataPieces.push(data);
     output += "Record " + (index + 1) + "\n";
     output += "Type: " + record.recordType + "\n";
+    output += "NDEF Record ID: " + (record.id ?? "Not present") + "\n";
     output += "Media: " + (record.mediaType || "none") + "\n";
     output += "Data:\n" + data + "\n\n";
   });
@@ -1072,6 +1308,7 @@ checkSupport();
 updateWriteForm();
 renderState();
 renderBackups();
+renderComparison();
 </script>
 </body>
 </html>
