@@ -35,7 +35,10 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
     final TagSnapshot[] compare={null,null};
     NfcAdapter adapter;
     LinearLayout body, root;
-    TextView statusView;
+    TextView statusView,emulationDetails;
+    TagSnapshot emulationRequested;
+    boolean hceFresh=true;
+    int lastLoggedReads=0;
     String status="Ready", tab="Scan";
     TagSnapshot last=null, selected=null, writeSnapshot=null;
     volatile boolean busy=false;
@@ -53,17 +56,22 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
         adapter=NfcAdapter.getDefaultAdapter(this);
         loadStore();
         stopEmulation(false);
-        if(state!=null){tab=state.getString("tab","Scan");status=state.getString("status","Ready");}
+        if(state!=null){tab=state.getString("tab","Scan");status="Emulate".equals(tab)?"Emulation stopped after app restart. Tap Start to arm it again.":state.getString("status","Ready");}
         render();
         diag("START", "Android "+Build.VERSION.SDK_INT+"; NFC "+(adapter!=null)+"; HCE "+supportsHce());
     }
     @Override public void onSaveInstanceState(Bundle s){s.putString("tab",tab);s.putString("status",status);super.onSaveInstanceState(s);}
     @Override public void onConfigurationChanged(Configuration c){super.onConfigurationChanged(c);render();}
-    @Override protected void onResume(){super.onResume();resumed=true;render();}
-    @Override protected void onPause(){
-        resumed=false;cancelScan(false);stopEmulation(false);super.onPause();
+    @Override protected void onResume(){
+        super.onResume();resumed=true;render();
+        if(emulationRequested!=null&&"Emulate".equals(tab))handler.post(()->{
+            if(resumed&&emulationRequested!=null&&"Emulate".equals(tab)&&!emulating)activateRequested();
+        });
     }
-    @Override protected void onDestroy(){handler.removeCallbacksAndMessages(null);super.onDestroy();}
+    @Override protected void onPause(){
+        suspendEmulation();resumed=false;cancelScan(false);super.onPause();
+    }
+    @Override protected void onDestroy(){stopEmulation(false);handler.removeCallbacksAndMessages(null);super.onDestroy();}
     boolean supportsHce(){return getPackageManager().hasSystemFeature(PackageManager.FEATURE_NFC_HOST_CARD_EMULATION);}
     int dp(int n){return (int)(n*getResources().getDisplayMetrics().density+0.5f);}
     GradientDrawable rounded(int color,int radius){GradientDrawable d=new GradientDrawable();d.setColor(color);d.setCornerRadius(dp(radius));return d;}
@@ -74,7 +82,7 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
     void gap(LinearLayout l,int n){View v=new View(this);l.addView(v,new LinearLayout.LayoutParams(-1,dp(n)));}
     void heading(LinearLayout l,String s){TextView t=label(s,22,TEXT);t.setTypeface(null,Typeface.BOLD);add(l,t);}
     void note(LinearLayout l,String s){add(l,label(s,14,MUTED));}
-    void panelText(LinearLayout l,String s){TextView t=label(s,14,TEXT);t.setTextIsSelectable(true);t.setPadding(dp(12),dp(9),dp(12),dp(9));t.setBackground(rounded(INSET,10));add(l,t);}
+    TextView panelText(LinearLayout l,String s){TextView t=label(s,14,TEXT);t.setTextIsSelectable(true);t.setPadding(dp(12),dp(9),dp(12),dp(9));t.setBackground(rounded(INSET,10));add(l,t);return t;}
     Button btn(String s,Runnable action,boolean accent){
         Button b=new Button(this);b.setText(s);b.setTextSize(14);b.setAllCaps(false);b.setMinHeight(dp(48));b.setMinimumHeight(dp(48));
         b.setTextColor(accent?BG:TEXT); b.setBackgroundTintList(ColorStateList.valueOf(accent?GREEN:PANEL));b.setOnClickListener(v->action.run());return b;
@@ -85,13 +93,15 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
         if(multiline)e.setMinLines(3); e.setPadding(dp(10),dp(7),dp(10),dp(7)); e.setBackground(rounded(INSET,8));add(l,e);gap(l,6);return e;
     }
     void setStatus(String s){status=s;if(statusView!=null)statusView.setText(s);}
-    void go(String t){if(busy){setStatus("Wait for the current NFC operation to complete.");return;}cancelScan(false);if(!"Emulate".equals(t))stopEmulation(false);tab=t;status="Ready";render();}
+    void go(String t){if(busy){setStatus("Wait for the current NFC operation to complete.");return;}if(t.equals(tab)){render();return;}cancelScan(false);if(!"Emulate".equals(t))stopEmulation(false);tab=t;status="Ready";render();}
     void render(){
+        emulationDetails=null;
+        if("Emulate".equals(tab)&&emulationRequested!=null)status=emulationBanner();
         root=column();root.setBackgroundColor(BG);root.setPadding(dp(14),dp(10),dp(14),dp(10));
         if(Build.VERSION.SDK_INT>=30)root.setOnApplyWindowInsetsListener((v,i)->{android.graphics.Insets b=i.getInsets(WindowInsets.Type.systemBars());v.setPadding(dp(14)+b.left,dp(10)+b.top,dp(14)+b.right,dp(10)+b.bottom);return i;});
         else root.setFitsSystemWindows(true);
         TextView title=label("ZAK NFC Tools",24,TEXT);title.setTypeface(null,Typeface.BOLD);add(root,title);
-        note(root,"Native Android  •  v0.1.0  •  Offline");
+        note(root,"Native Android  •  v0.1.1  •  Offline");
         LinearLayout nav=column();
         for(int i=0;i<tabs.length;i+=4){
             LinearLayout line=row();
@@ -216,16 +226,48 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
     static String uidResult(TagSnapshot a,TagSnapshot b){String u=TagSnapshot.norm(a.uid),v=TagSnapshot.norm(b.uid);return u.isEmpty()||v.isEmpty()?"Unavailable":u.equals(v)?"Match":"Different";}
     static String dataResult(TagSnapshot a,TagSnapshot b){return a.ndef==null||b.ndef==null?"Unavailable":Arrays.equals(a.ndef,b.ndef)?"Exact byte match":"Different";}
     void comparisonDiagnostic(){if(compare[0]!=null&&compare[1]!=null)diag("COMPARE","UID: "+uidResult(compare[0],compare[1])+"; NDEF: "+dataResult(compare[0],compare[1]));}
+    boolean isEmulationActive(){return emulating&&NdefEmulationService.active()&&resumed;}
+    String emulationBanner(){
+        if(emulationRequested==null)return "Emulation stopped.";
+        return isEmulationActive()?"Ready to emulate: "+emulationRequested.name:
+            "Emulation paused — it resumes when this app returns to the foreground.";
+    }
+    String emulationDetailText(){
+        EmulationTelemetry.Snapshot t=NdefEmulationService.snapshot();
+        String mode=isEmulationActive()?"READY — keep screen unlocked":emulationRequested!=null?"PAUSED — no data being served":"STOPPED";
+        String reader=t.selected?"Reader selected NDEF application":t.completed>0?"Reader session ended; NDEF served":t.commands>0?"Reader commands received; no active selection":"Waiting for reader";
+        return "HCE hardware support: "+(supportsHce()?"Available":"Unavailable")+
+          "\nMode: "+mode+"\nReader: "+reader+
+          "\nReader commands: "+t.commands+"\nNDEF application selections: "+t.selections+
+          "\nPayload bytes served to current reader: "+t.uniqueBytes+" / "+t.length+
+          "\nComplete NDEF reads: "+t.completed+"\nReader disconnects: "+t.disconnects;
+    }
+    final Runnable hceRefresh=new Runnable(){public void run(){
+        if(!resumed||!"Emulate".equals(tab)||emulationRequested==null)return;
+        if(emulationDetails!=null)emulationDetails.setText(emulationDetailText());
+        EmulationTelemetry.Snapshot t=NdefEmulationService.snapshot();
+        if(t.completed>lastLoggedReads){diag("HCE_READ","Complete NDEF reads="+t.completed+"; message bytes="+t.length);lastLoggedReads=t.completed;}
+        handler.postDelayed(this,500);
+    }};
     void emulationScreen(){
-        heading(body,"NFC emulation");note(body,"Read-only NFC Forum Type 4 (ISO-DEP) test mode. Android assigns its own RF UID. A saved tag UID cannot be transmitted as the hardware UID, and this does not impersonate an NTAG Type 2 chip.");
-        panelText(body,"HCE hardware support: "+(supportsHce()?"Available":"Unavailable")+"\nMode: "+(emulating?"ACTIVE — keep app visible and phone unlocked":"Stopped"));
-        if(emulating){button(body,"Stop emulation",()->{stopEmulation(true);render();},true);note(body,"Some readers require a specific tag type and will not read a Type 4 phone emulation. Use a second NFC reader or phone.");return;}
+        heading(body,"NFC emulation");
+        note(body,"Read-only NFC Forum Type 4 (ISO-DEP) test mode. The NFC controller, not this app, sets the RF hardware UID.");
+        emulationDetails=panelText(body,emulationDetailText());
+        handler.removeCallbacks(hceRefresh);
+        if(emulationRequested!=null){
+            note(body,"Selected test card: "+emulationRequested.name+"\nSaved Hardware ID (UID): "+(emulationRequested.uid.isEmpty()?"None — demo or unavailable":emulationRequested.uid)+" (reference only, not transmitted)");
+            button(body,"Stop emulation",()->{stopEmulation(true);render();},true);
+            if(!isEmulationActive()&&resumed)button(body,"Resume emulation",this::activateRequested,false);
+            note(body,"A ready indicator means Android accepted the HCE service. A complete read confirms all NDEF payload bytes were served to an external compatible reader. Use a second NFC phone or reader.");
+            if(resumed)handler.post(hceRefresh);
+            return;
+        }
         button(body,"Start demo test card",()->{
             byte[] data=new NdefMessage(NdefRecord.createTextRecord("en","ZAK NFC TOOLS — DEMO TEST CARD")).toByteArray();
             startEmulation(new TagSnapshot("Demo test card","",Instant.now().toString(),"Type 4",new String[0],-1,false,data,"Demo"));
         },true);
         button(body,"Emulate saved NDEF message",()->chooseBackup("Choose an authorized test tag",this::askEmulate),false);
-        note(body,"The emulated payload is readable NDEF only. No protected memory, access keys, factory UID, or credential authentication is emulated. For authorized bench testing, not identity or patrol-proof replacement.");
+        note(body,"Emulation pauses when the app is not in the foreground and resumes on return. Stop ends the session. Only NDEF test data is served; no copied hardware UID, protected memory, or authentication.");
     }
     void askEmulate(TagSnapshot b){
         if(b.ndef==null){setStatus("No readable NDEF message to emulate.");return;}
@@ -235,20 +277,37 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
         if(busy){setStatus("Wait for the running NFC operation.");return;}
         if(adapter==null||!adapter.isEnabled()||!supportsHce()){setStatus("NFC and host card emulation must be available and enabled.");return;}
         if(b.ndef==null||b.ndef.length==0||b.ndef.length>NdefEmulationService.MAX_FILE-2){setStatus("NDEF unavailable or exceeds emulation capacity (8190 bytes).");return;}
-        cancelScan(false);
-        try{
-            NdefEmulationService.activate(b.ndef);
-            CardEmulation ce=CardEmulation.getInstance(adapter);
-            boolean preferred=ce.setPreferredService(this,new ComponentName(this,NdefEmulationService.class));
-            if(!preferred){stopEmulation(false);throw new Exception("Android could not select this HCE service. Check NFC settings and other payment/NFC apps.");}
-            emulating=true;setStatus("Emulation active: "+b.name+" • saved UID: "+TagSnapshot.visible(b.uid)+" (not transmitted)");diag("HCE_START","NDEF bytes="+b.ndef.length);render();
-        }catch(Exception ex){stopEmulation(false);setStatus("Emulation unavailable: "+ex.getMessage());}
+        cancelScan(false);stopEmulation(false);
+        emulationRequested=b;hceFresh=true;lastLoggedReads=0;
+        activateRequested();
     }
-    void stopEmulation(boolean announce){
+    void activateRequested(){
+        TagSnapshot b=emulationRequested;
+        if(b==null||!resumed||!"Emulate".equals(tab))return;
+        if(isEmulationActive()){render();return;}
+        try{
+            if(adapter==null||!adapter.isEnabled()||!supportsHce())throw new Exception("Enable NFC and retry.");
+            boolean preferred=CardEmulation.getInstance(adapter).setPreferredService(this,new ComponentName(this,NdefEmulationService.class));
+            if(!preferred)throw new Exception("Android could not select the HCE service.");
+            NdefEmulationService.activate(b.ndef,hceFresh);emulating=true;
+            diag(hceFresh?"HCE_START":"HCE_RESUME","NDEF bytes="+b.ndef.length);hceFresh=false;
+            setStatus(emulationBanner());render();
+        }catch(Exception ex){
+            stopEmulation(false);setStatus("Emulation unavailable: "+ex.getMessage());render();
+        }
+    }
+    void suspendEmulation(){
+        handler.removeCallbacks(hceRefresh);
         NdefEmulationService.deactivate();
         if(emulating&&adapter!=null)try{CardEmulation.getInstance(adapter).unsetPreferredService(this);}catch(Exception ignored){}
-        if(emulating){diag("HCE_STOP","Stopped");emulating=false;}
-        if(announce)setStatus("NFC emulation stopped.");
+        if(emulating){diag("HCE_PAUSE","RF data off while app is paused");emulating=false;}
+        if(emulationRequested!=null){setStatus("Emulation paused — it resumes when this app returns to the foreground.");if(emulationDetails!=null)emulationDetails.setText(emulationDetailText());}
+    }
+    void stopEmulation(boolean announce){
+        boolean hadSession=emulationRequested!=null||emulating;
+        suspendEmulation();emulationRequested=null;hceFresh=true;
+        if(hadSession)diag("HCE_STOP","Session ended");
+        if(announce||hadSession)setStatus("NFC emulation stopped.");
     }
     void patrolScreen(){
         heading(body,"Patrol test mode");note(body,"Mock login and locally recorded demo checkpoint scans only; not official timekeeping.");
