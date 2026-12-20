@@ -1,0 +1,11 @@
+<resources>
+    <style name="AppTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#74E5B2</item>
+        <item name="android:windowBackground">#111820</item>
+        <item name="android:statusBarColor">#111820</item>
+        <item name="android:navigationBarColor">#111820</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+    <string name="hce_description">ZAK NFC read-only test card</string>
+</resources>
