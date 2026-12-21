@@ -80,6 +80,46 @@ final class NtagInspector {
         if(result==null||result.length!=2)throw new IOException("Password not accepted");
         Arrays.fill(result,(byte)0);
     }
+    // One user-supplied password attempt. No automatic retries, protected data reads, or password recovery.
+    static void verifyKnownPassword(Tag tag,NtagProfile.Config expected,byte[] password) throws Exception {
+        if(expected==null||!expected.protectedMemory())throw new IOException("Password protection not available");
+        NfcA a=NfcA.get(tag);if(a==null)throw new IOException("NFC-A unavailable");
+        try{
+            a.connect();NtagProfile p=identify(a);if(p==null)throw new IOException("Unsupported chip");
+            NtagProfile.Config live=new NtagProfile.Config(p,configBytes(a,p));
+            if(!expected.sameSettings(live))throw new IOException("Configuration changed; rescan");
+            authenticate(a,password);
+        }finally{try{a.close();}catch(Exception ignored){}}
+    }
+    /** Existing personal write-protected tag; authenticate current password, preserve unrelated settings.
+     * Caller checks explicit ownership, same scanned UID and saved backup. No counter/shared-password changes. */
+    static void changeExistingPassword(Tag tag,NtagProfile.Config expected,String operation,byte[] current,byte[] next)throws Exception{
+        if(ManagerAvailability.existingPassword(ManagerAvailability.Reason.READY,expected,false,true)!=ManagerAvailability.Reason.READY
+            ||expected==null||!expected.protectedMemory())throw new IOException("Unsupported password configuration");
+        if(!"owner-password-change".equals(operation)&&!"owner-password-disable".equals(operation))throw new IOException("Unsupported operation");
+        if("owner-password-change".equals(operation)&&(next==null||next.length!=4))throw new IOException("New password required");
+        NfcA a=NfcA.get(tag);if(a==null)throw new IOException("NFC-A unavailable");
+        try{
+            a.connect();NtagProfile p=identify(a);if(p==null)throw new IOException("Unsupported chip");
+            byte[] raw=configBytes(a,p);
+            NtagProfile.Config c=new NtagProfile.Config(p,raw);
+            if(!expected.sameSettings(c)||ManagerAvailability.existingPassword(ManagerAvailability.Reason.READY,c,false,true)!=ManagerAvailability.Reason.READY)
+                throw new IOException("Configuration changed or is restricted; rescan");
+            // Current password is always required; only one explicit attempt.
+            authenticate(a,current);
+            byte[] cfg=Arrays.copyOfRange(raw,0,4);
+            if("owner-password-change".equals(operation)){
+                page(a,p.configPage+2,next);
+                authenticate(a,next); // Confirm intentionally supplied new password, not a retry.
+            }else{
+                cfg[3]=(byte)255;
+                page(a,p.configPage,cfg);
+            }
+            byte[] after=configBytes(a,p);
+            if(!Arrays.equals(cfg,Arrays.copyOfRange(after,0,4))||!Arrays.equals(Arrays.copyOfRange(raw,4,8),Arrays.copyOfRange(after,4,8)))
+                throw new IOException("Configuration readback differs; inspect before retry");
+        }finally{try{a.close();}catch(Exception ignored){}}
+    }
     /** Caller must verify the live tag is a previously enrolled personal tag, with expected NDEF bytes. */
     static void changePersonalSetting(Tag tag,NtagProfile.Config expected,String operation,byte[] current,byte[] next) throws Exception{
         if(expected==null||!expected.basicPersonalSettings())throw new IOException("Unsupported or restricted configuration");
