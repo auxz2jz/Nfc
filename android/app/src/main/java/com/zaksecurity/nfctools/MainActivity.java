@@ -191,7 +191,7 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
         if(Build.VERSION.SDK_INT>=30)root.setOnApplyWindowInsetsListener((v,i)->{android.graphics.Insets b=i.getInsets(WindowInsets.Type.systemBars());v.setPadding(dp(14)+b.left,dp(10)+b.top,dp(14)+b.right,dp(10)+b.bottom);return i;});
         else root.setFitsSystemWindows(true);
         TextView title=label("ZAK NFC Tools",24,TEXT);title.setTypeface(null,Typeface.BOLD);add(root,title);
-        note(root,"Native Android  •  v0.1.4  •  Offline");
+        note(root,"Native Android  •  v0.1.5  •  Offline");
         LinearLayout nav=column();
         for(int i=0;i<tabs.length;i+=4){
             LinearLayout line=row();
@@ -312,6 +312,21 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
     ManagerAvailability.Reason contentReason(TagSnapshot t){
         return ManagerAvailability.content(t!=null,enrolled(t),previouslyEnrolled(t),t!=null&&Boolean.TRUE.equals(t.writable),managerConfig(t),t!=null&&provisionedPassword(t));
     }
+    boolean hasBackup(TagSnapshot t){
+        if(t==null||t.ndef==null||TagSnapshot.norm(t.uid).isEmpty())return false;
+        for(TagSnapshot b:backups)if(TagSnapshot.norm(t.uid).equals(TagSnapshot.norm(b.uid))&&Arrays.equals(t.ndef,b.ndef))return true;
+        return false;
+    }
+    ManagerAvailability.Reason passwordVerifyReason(TagSnapshot t){
+        return ManagerAvailability.verifyPassword(t!=null,t!=null&&!TagSnapshot.norm(t.uid).isEmpty(),knownNtag(t),managerConfig(t));
+    }
+    ManagerAvailability.Reason existingPasswordReason(TagSnapshot t){
+        return ManagerAvailability.existingPassword(passwordVerifyReason(t),managerConfig(t),previouslyEnrolled(t),hasBackup(t));
+    }
+    ManagerAvailability.Reason effectivePasswordChangeReason(TagSnapshot t){
+        ManagerAvailability.Reason managed=ManagerAvailability.option(hardwareReason(t),managerConfig(t),"password-change");
+        return managed==ManagerAvailability.Reason.READY?managed:existingPasswordReason(t);
+    }
     void option(LinearLayout l,String title,ManagerAvailability.Reason reason,Runnable action,boolean accent){
         boolean enabled=reason==ManagerAvailability.Reason.READY;
         Button b=btn(title,action,accent&&enabled);b.setEnabled(enabled);
@@ -341,9 +356,15 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
         }
         heading(body,"Password and write protection");
         hardwareOption("Enable password / write protection","password-enable",hardware,c);
-        hardwareOption("Change password (current + new)","password-change",hardware,c);
-        hardwareOption("Remove write protection (current password)","password-disable",hardware,c);
-        note(body,"For a compatible app-managed tag, protected actions prompt for the current password. Permanent hardware locking cannot be undone. Passwords are not saved; there is no password recovery.");
+        option(body,"Verify existing password",passwordVerifyReason(t),()->existingPasswordDialog("verify-password"),true);
+        ManagerAvailability.Reason managedChange=ManagerAvailability.option(hardware,c,"password-change");
+        ManagerAvailability.Reason existingChange=existingPasswordReason(t);
+        boolean managedPassword=managedChange==ManagerAvailability.Reason.READY;
+        ManagerAvailability.Reason change=managedPassword?managedChange:existingChange;
+        option(body,"Change password (current + new)",change,()->{if(managedPassword)settingDialog("password-change");else existingPasswordDialog("owner-password-change");},false);
+        option(body,"Remove write protection (current password)",change,()->{if(managedPassword)settingDialog("password-disable");else existingPasswordDialog("owner-password-disable");},false);
+        note(body,"Verify an existing password without registering or erasing your tag. Password changes on eligible personal tags require the current password. Save a backup first. Permanent hardware locks cannot be undone. Passwords are not saved; there is no password recovery.");
+        if(c!=null&&c.failedAttemptLimit()!=0)panelText(body,"WARNING: This chip has a limited password-attempt counter. Wrong passwords may permanently block access. Verify only if you are certain of the password.");
         heading(body,"Hardware counter");
         hardwareOption("Enable test-tag counter","counter-enable",hardware,c);
         hardwareOption("Disable test-tag counter","counter-disable",hardware,c);
@@ -390,7 +411,7 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
         NtagProfile.Config c=managerConfig(t);
         String model=knownNtag(t)?t.liveChip.profile.model:"unknown";
         // Fixed categories only; never export UID, NDEF payload, GPS coordinates, password or counter value.
-        diag("MANAGER_CAPABILITIES","version=0.1.4; chip="+model+
+        diag("MANAGER_CAPABILITIES","version=0.1.5; chip="+model+
             "; configReadable="+(c!=null)+"; password="+(c==null?"unknown":c.protectedMemory()?(c.readWriteProtection()?"read_write":"write_only"):"off")+
             "; configLocked="+(c==null?"unknown":c.configLocked())+
             "; counterEnabled="+(c==null?"unknown":c.counterEnabled())+
@@ -398,8 +419,14 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
             "; records="+t.records().length+"; capacity="+t.maxBytes+
             "; registration="+registrationReason(t).name()+"; chipSettings="+hardwareReason(t).name()+"; ndefEditor="+contentReason(t).name()+
             "; enablePassword="+ManagerAvailability.option(hardwareReason(t),c,"password-enable").name()+
-            "; changePassword="+ManagerAvailability.option(hardwareReason(t),c,"password-change").name()+
-            "; removeProtection="+ManagerAvailability.option(hardwareReason(t),c,"password-disable").name());
+            "; changePassword="+effectivePasswordChangeReason(t).name()+
+            "; removeProtection="+effectivePasswordChangeReason(t).name()+
+            "; verifyExistingPassword="+passwordVerifyReason(t).name()+"; existingPasswordChanges="+existingPasswordReason(t).name()+
+            "; readWriteProtected="+(c==null?"unknown":c.readWriteProtection())+
+            "; counterPasswordProtected="+(c==null?"unknown":c.counterProtected())+
+            "; passwordAttemptLimit="+(c==null?"unknown":c.failedAttemptLimit())+
+            "; mirrorActive="+(c==null?"unknown":c.mirrorActive())+
+            "; standardWriteProtectionScope="+(c==null?"unknown":c.auth0==4));
     }
     static final String[] RECORD_KINDS={"Website (HTTP/HTTPS)","Plain text","Email address","Telephone number","SMS URI","Location (geo URI)","JSON (application/json)"};
     static int recordKind(NdefRecord r){
@@ -472,16 +499,72 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
             }catch(Exception e){if(old!=null)Arrays.fill(old,(byte)0);if(n!=null)Arrays.fill(n,(byte)0);setStatus(e.getMessage());if(next!=null)next.setError(e.getMessage());else if(current!=null)current.setError(e.getMessage());}
         }));dlg.show();
     }
+    void existingPasswordDialog(String operation){
+        TagSnapshot t=managerTag;
+        boolean verify="verify-password".equals(operation),change="owner-password-change".equals(operation);
+        ManagerAvailability.Reason reason=verify?passwordVerifyReason(t):existingPasswordReason(t);
+        if(busy||reason!=ManagerAvailability.Reason.READY){setStatus(reason.message);return;}
+        NtagProfile.Config c=managerConfig(t);
+        LinearLayout form=column();form.setPadding(dp(16),dp(8),dp(16),dp(8));
+        note(form,verify?"One check of the existing password. No password or data will be written. This does not unlock a future NFC session.":change?"Changes this personal tag's password only. Keep the new password safe; there is no recovery.":"Disables write-password enforcement on this personal tag. It does not reverse permanent memory locks or erase the previous password bytes.");
+        if(c.failedAttemptLimit()!=0)panelText(form,"IRREVERSIBLE LOCKOUT WARNING: Incorrect passwords can permanently block access. Only continue if certain of the current password. No automatic retry.");
+        note(form,"Enter exactly 8 hexadecimal characters representing the original 4-byte password. Do not guess. Passwords are not retained or exported.");
+        EditText current=input(form,"Current password (8 hex digits)","",false);
+        EditText repeat=input(form,"Repeat current password","",false);
+        EditText next=change?input(form,"New password (8 hex digits)","",false):null;
+        EditText confirm=change?input(form,"Repeat new password","",false):null;
+        for(EditText e:new EditText[]{current,repeat,next,confirm})if(e!=null){
+            e.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+            e.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+            e.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(8)});
+        }
+        CheckBox owner=new CheckBox(this);owner.setText("I own this personal tag and know its current password.");owner.setTextColor(TEXT);add(form,owner);
+        ScrollView scroll=new ScrollView(this);scroll.addView(form);
+        AlertDialog dlg=new AlertDialog.Builder(this).setTitle(verify?"Verify known password":change?"Change existing password":"Remove existing write protection")
+            .setView(scroll).setNegativeButton("Cancel",null).setPositiveButton(verify?"Verify once":"Confirm",null).create();
+        dlg.setOnShowListener(v->{
+            dlg.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            Button apply=dlg.getButton(AlertDialog.BUTTON_POSITIVE);apply.setEnabled(false);
+            owner.setOnCheckedChangeListener((b,checked)->apply.setEnabled(checked));
+            apply.setOnClickListener(b->{
+                byte[] old=null,n=null;
+                try{
+                    if(!owner.isChecked())throw new Exception("Confirm ownership first");
+                    String entered=current.getText().toString();
+                    if(!entered.equalsIgnoreCase(repeat.getText().toString()))throw new Exception("Current password entries differ");
+                    old=parsePassword(entered);
+                    if(change){String p=next.getText().toString();if(!p.equalsIgnoreCase(confirm.getText().toString()))throw new Exception("New passwords differ");n=parsePassword(p);
+                        if(p.equalsIgnoreCase("FFFFFFFF")||p.equals("00000000"))throw new Exception("Choose a non-default password");}
+                    current.setText("");repeat.setText("");if(next!=null){next.setText("");confirm.setText("");}
+                    dlg.dismiss();armManager(new ManagerAction(operation,t,null,old,n));
+                }catch(Exception e){
+                    if(old!=null)Arrays.fill(old,(byte)0);if(n!=null)Arrays.fill(n,(byte)0);
+                    current.setError(e.getMessage());
+                }
+            });
+        });
+        dlg.setOnDismissListener(d->{current.setText("");repeat.setText("");if(next!=null){next.setText("");confirm.setText("");}});
+        dlg.show();
+    }
     void armManager(ManagerAction action){
         if(busy||!resumed||adapter==null||!adapter.isEnabled()){action.clearSecrets();setStatus("Enable NFC and wait for the current operation.");return;}
         Request r=new Request("manage-action",null,false);r.managerAction=action;arm(r);
-        if(pending.get()!=r)action.clearSecrets();
     }
     void validateSameTag(Tag tag,TagSnapshot t)throws IOException{
         if(t==null||TagSnapshot.norm(t.uid).isEmpty()||!TagSnapshot.norm(t.uid).equals(TagSnapshot.norm(TagSnapshot.hex(tag.getId()))))throw new IOException("Different tag detected; no changes made");
     }
     String performManager(Tag tag,ManagerAction a)throws Exception{
         TagSnapshot t=a.original;validateSameTag(tag,t);
+        if("verify-password".equals(a.operation)){
+            if(passwordVerifyReason(t)!=ManagerAvailability.Reason.READY)throw new IOException("Password verification unavailable");
+            NtagInspector.verifyKnownPassword(tag,managerConfig(t),a.current);
+            return "Current password accepted. No settings or NDEF content were written. Authentication ends when the tag leaves the field.";
+        }
+        if("owner-password-change".equals(a.operation)||"owner-password-disable".equals(a.operation)){
+            if(existingPasswordReason(t)!=ManagerAvailability.Reason.READY)throw new IOException("Existing password settings unavailable");
+            NtagInspector.changeExistingPassword(tag,managerConfig(t),a.operation,a.current,a.next);
+            return "owner-password-change".equals(a.operation)?"New password accepted. Other chip settings unchanged. Scan again.":"Write-password protection disabled. Permanent locks, counter settings and NDEF content were not changed. Scan again.";
+        }
         if("format".equals(a.operation)){
             NdefFormatable f=NdefFormatable.get(tag);
             if(f==null||Ndef.get(tag)!=null)throw new IOException("Tag is not unformatted; no changes made");
@@ -690,19 +773,19 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
         button(body,"Clear diagnostics",()->{diagnostics.clear();getSharedPreferences("diagnostics",MODE_PRIVATE).edit().remove("events").apply();render();},false);
     }
     void arm(Request r){
-        if(!resumed||busy){setStatus("Wait for the current operation.");return;}
-        if(adapter==null||!adapter.isEnabled()){setStatus("Enable NFC and retry.");return;}
+        if(!resumed||busy){if(r.managerAction!=null)r.managerAction.clearSecrets();setStatus("Wait for the current operation.");return;}
+        if(adapter==null||!adapter.isEnabled()){if(r.managerAction!=null)r.managerAction.clearSecrets();setStatus("Enable NFC and retry.");return;}
         stopEmulation(false);cancelScan(false);
         if(!r.kind.equals("write")&&!r.kind.equals("manage-action")&&locationEnabled&&!locationGranted()&&!locationWasAsked()){
             setStatus("Grant location access if desired, then tap Scan again.");requestScanLocation();return;
         }
         startLocation(r);
         pending.set(r);
-        String msg=r.kind.equals("manage-action")?"Tap the same registered or new blank personal test tag.":r.kind.equals("write")?"Hold a blank replacement tag. Keep the original away.":r.kind.startsWith("compare")?"Hold Tag "+sides[Integer.parseInt(r.kind.substring(7))]+".":"Hold the tag against the back of your phone.";
+        String msg=r.kind.equals("manage-action")?"Tap the same personal tag you just scanned.":r.kind.equals("write")?"Hold a blank replacement tag. Keep the original away.":r.kind.startsWith("compare")?"Hold Tag "+sides[Integer.parseInt(r.kind.substring(7))]+".":"Hold the tag against the back of your phone.";
         setStatus(msg+(r.captureLocation?(locationListener!=null?" Seeking location.":" "+locationReason+"."):""));
         try {adapter.enableReaderMode(this,this,NfcAdapter.FLAG_READER_NFC_A|NfcAdapter.FLAG_READER_NFC_B|NfcAdapter.FLAG_READER_NFC_F|NfcAdapter.FLAG_READER_NFC_V|NfcAdapter.FLAG_READER_NFC_BARCODE,null);
             handler.postDelayed(()->{if(pending.compareAndSet(r,null)){if(r.managerAction!=null)r.managerAction.clearSecrets();disableReader();stopLocation();setStatus("Scan timed out after 30 seconds.");diag("TIMEOUT",r.kind);}},30000);
-        } catch(Exception ex){pending.set(null);if(r.managerAction!=null)r.managerAction.clearSecrets();stopLocation();setStatus("Could not activate reader: "+ex.getMessage());}
+        } catch(Exception ex){if(pending.compareAndSet(r,null)&&r.managerAction!=null)r.managerAction.clearSecrets();stopLocation();setStatus("Could not activate reader: "+ex.getMessage());}
     }
     void disableReader(){if(adapter!=null)try{adapter.disableReaderMode(this);}catch(Exception ignored){}}
     void cancelScan(boolean announce){
