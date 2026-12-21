@@ -29,7 +29,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 public class MainActivity extends Activity implements NfcAdapter.ReaderCallback {
     final int BG=0xff111820, PANEL=0xff202b36, INSET=0xff16212b, TEXT=0xffe9f1f6, MUTED=0xffafc2d2, GREEN=0xff74e5b2, WARN=0xffffc978, BLUE=0xff9ac8ff;
-    final String[] tabs={"Scan","Backups","Write","Compare","Emulate","Patrol","Logs"};
+    final String[] tabs={"Scan","Backups","Write","Manage","Compare","Emulate","Patrol","Logs"};
     final Handler handler=new Handler(Looper.getMainLooper());
     final AtomicReference<Request> pending=new AtomicReference<>();
     final List<TagSnapshot> backups=new ArrayList<>();
@@ -101,7 +101,7 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
     }
     void startLocation(Request r){
         stopLocation();locationFixes.clear();
-        r.captureLocation=locationEnabled&&!r.kind.equals("write");
+        r.captureLocation=locationEnabled&&!r.kind.equals("write")&&!r.kind.equals("manage-action");
         if(!r.captureLocation){locationReason="Location tagging disabled";return;}
         if(!locationGranted()){locationReason="Unavailable (permission not granted)";return;}
         if(locationManager==null){locationReason="Unavailable (no location service)";return;}
@@ -136,7 +136,7 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
         locationWait=null;handler.removeCallbacks(finish);finish.run();
     }
     static class Request {
-        final String kind; final TagSnapshot source; final boolean allowFormat; boolean captureLocation;
+        final String kind; final TagSnapshot source; final boolean allowFormat; boolean captureLocation; ManagerAction managerAction;
         Request(String k,TagSnapshot s,boolean f){kind=k;source=s;allowFormat=f;}
     }
     @Override public void onCreate(Bundle state){
@@ -191,7 +191,7 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
         if(Build.VERSION.SDK_INT>=30)root.setOnApplyWindowInsetsListener((v,i)->{android.graphics.Insets b=i.getInsets(WindowInsets.Type.systemBars());v.setPadding(dp(14)+b.left,dp(10)+b.top,dp(14)+b.right,dp(10)+b.bottom);return i;});
         else root.setFitsSystemWindows(true);
         TextView title=label("ZAK NFC Tools",24,TEXT);title.setTypeface(null,Typeface.BOLD);add(root,title);
-        note(root,"Native Android  •  v0.1.2  •  Offline");
+        note(root,"Native Android  •  v0.1.3  •  Offline");
         LinearLayout nav=column();
         for(int i=0;i<tabs.length;i+=4){
             LinearLayout line=row();
@@ -204,7 +204,7 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
         if(adapter==null)note(root,"No NFC adapter detected. Backups and comparisons still work.");
         else if(!adapter.isEnabled())button(root,"Enable NFC in Settings",()->startActivity(new Intent(Settings.ACTION_NFC_SETTINGS)),true);
         ScrollView sc=new ScrollView(this);sc.setFillViewport(false);body=column();body.setPadding(0,dp(12),0,dp(24));sc.addView(body,new ScrollView.LayoutParams(-1,-2));root.addView(sc,new LinearLayout.LayoutParams(-1,0,1));
-        switch(tab){case "Backups":backupsScreen();break;case "Write":writeScreen();break;case "Compare":compareScreen();break;case "Emulate":emulationScreen();break;case "Patrol":patrolScreen();break;case "Logs":logsScreen();break;default:scanScreen();}
+        switch(tab){case "Backups":backupsScreen();break;case "Write":writeScreen();break;case "Manage":managerScreen();break;case "Compare":compareScreen();break;case "Emulate":emulationScreen();break;case "Patrol":patrolScreen();break;case "Logs":logsScreen();break;default:scanScreen();}
         setContentView(root);
     }
     void scanScreen(){
@@ -213,6 +213,7 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
         locationControls();
         if(last!=null){gap(body,6);heading(body,TagSnapshot.visible(last.uid));note(body,"Hardware ID (UID)");panelText(body,last.summary());
             button(body,"Save this tag as backup",()->savePrompt(last),true);
+            button(body,"Open Tag Manager",()->{go("Manage");arm(new Request("manager",null,false));},false);
             button(body,"Use as Tag A",()->{compare[0]=last;go("Compare");},false);
             button(body,"Use as Tag B",()->{compare[1]=last;go("Compare");},false);
         }
@@ -250,10 +251,227 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
         if(!storageError.isEmpty()){setStatus("Backup store cannot be modified until recovered.");return;}
         if(backups.size()>=200){setStatus("Backup limit reached. Export and remove unused backups first.");return;}
         TagSnapshot copy=new TagSnapshot(name.length()>100?name.substring(0,100):name,t.uid,t.captured,t.ndefType,t.tech,t.maxBytes,t.writable,t.ndef,t.origin);
-        copy.scanLocation=t.scanLocation;copy.locationStatus=t.locationStatus;
+        copy.chipInfo=t.chipInfo;copy.scanLocation=t.scanLocation;copy.locationStatus=t.locationStatus;
         backups.add(0,copy);if(persistBackups()){selected=copy;setStatus("Backup saved: "+copy.name);diag("BACKUP_SAVE","records="+copy.records().length+"; UID available="+!copy.uid.isEmpty());}else backups.remove(copy);
         render();
     }
+    // Tag Manager is deliberately separate from backup restoration, emulation and patrol.
+    TagSnapshot managerTag;
+    final List<NdefRecord> managerDraft=new ArrayList<>();
+    static final class ManagerAction {
+        final String operation;
+        final TagSnapshot original;
+        final byte[] message,current,next;
+        ManagerAction(String op,TagSnapshot original,byte[] message,byte[] current,byte[] next){
+            this.operation=op;this.original=original;this.message=message;this.current=current;this.next=next;
+        }
+        void clearSecrets(){if(current!=null)Arrays.fill(current,(byte)0);if(next!=null)Arrays.fill(next,(byte)0);}
+    }
+    SharedPreferences personalTags(){return getSharedPreferences("personal_test_tags",MODE_PRIVATE);}
+    static String digest(byte[] data){
+        try{return TagSnapshot.hex(java.security.MessageDigest.getInstance("SHA-256").digest(data==null?new byte[0]:data));}
+        catch(Exception e){throw new IllegalStateException(e);}
+    }
+    boolean enrolled(TagSnapshot t){
+        return t!=null&&!TagSnapshot.norm(t.uid).isEmpty()&&personalTags().getString("data:"+TagSnapshot.norm(t.uid),"").equals(digest(t.ndef));
+    }
+    boolean provisionedPassword(TagSnapshot t){return personalTags().getBoolean("pwd:"+TagSnapshot.norm(t.uid),false);}
+    void rememberPersonal(TagSnapshot t,byte[] bytes,Boolean passwordState) throws IOException{
+        String id=TagSnapshot.norm(t.uid);
+        SharedPreferences.Editor e=personalTags().edit().putString("data:"+id,digest(bytes));
+        if(passwordState!=null)e.putBoolean("pwd:"+id,passwordState);
+        if(!e.commit())throw new IOException("Local registration could not be saved");
+    }
+    static boolean blank(NdefMessage m){
+        if(m==null)return true;
+        for(NdefRecord r:m.getRecords())if(r.getTnf()!=NdefRecord.TNF_EMPTY)return false;
+        return true;
+    }
+    static boolean blankSnapshot(TagSnapshot t){
+        if(t==null||!Boolean.TRUE.equals(t.writable)||t.ndefType.contains("failed")||t.ndefType.contains("Unavailable"))return false;
+        try{return blank(t.ndef==null?null:new NdefMessage(t.ndef));}catch(Exception e){return false;}
+    }
+    NtagProfile.Config managerConfig(TagSnapshot t){return t==null||t.liveChip==null?null:t.liveChip.config;}
+    boolean canManageSettings(TagSnapshot t){
+        NtagProfile.Config c=managerConfig(t);
+        return enrolled(t)&&c!=null&&c.basicPersonalSettings()&&c.protectedMemory()==provisionedPassword(t);
+    }
+    void loadManager(TagSnapshot t){
+        managerTag=t;managerDraft.clear();
+        if(t!=null)for(NdefRecord r:t.records())if(r.getTnf()!=NdefRecord.TNF_EMPTY)managerDraft.add(r);
+    }
+    void managerScreen(){
+        heading(body,"Tag Manager");
+        note(body,"Scan a physical NFC tag to inspect its content and settings. Changes require a second tap of the same personal test tag.");
+        button(body,"Scan tag for settings",()->arm(new Request("manager",null,false)),true);
+        button(body,"Cancel",()->cancelScan(true),false);
+        if(managerTag==null){note(body,"Scan a tag to show available controls.");return;}
+        TagSnapshot t=managerTag;NtagProfile.Config c=managerConfig(t);
+        boolean own=enrolled(t);
+        panelText(body,"Hardware ID (UID): "+TagSnapshot.visible(t.uid)+"\nFormat: "+t.ndefType+"\nNDEF capacity: "+(t.maxBytes>=0?t.maxBytes+" bytes":"Unavailable")+"\nWritable: "+(t.writable==null?"Unknown":t.writable?"Yes":"No")+"\nPersonal test tag: "+(own?"Registered":"Not registered"));
+        button(body,"Save scan backup",()->savePrompt(t),false);
+        heading(body,"Chip options");
+        panelText(body,t.chipSummary());
+        note(body,"A hardware counter counts chip read activations, not verified visits. Reading settings may itself affect the count. UID, counter value, locks and factory data are read-only here.");
+        if(!own&&blankSnapshot(t)&&!TagSnapshot.norm(t.uid).isEmpty()&&(c==null||(!c.protectedMemory()&&c.basicPersonalSettings()))){
+            button(body,"Register blank personal test tag",()->new AlertDialog.Builder(this).setTitle("Register a new blank tag?")
+                .setMessage("Use only a new blank tag you own. Registered test tags can be edited from this phone. Existing credentials and nonblank tags cannot be registered.")
+                .setNegativeButton("Cancel",null).setPositiveButton("Register",(d,w)->armManager(new ManagerAction("register",t,null,null,null))).show(),true);
+        }
+        if(!own&&"NDEF-formattable".equals(t.ndefType)){
+            button(body,"Initialize new blank tag as NDEF",()->new AlertDialog.Builder(this).setTitle("Format an unused tag?")
+                .setMessage("Only use a new blank tag you own. Formatting could erase data. Re-scan after formatting to verify it before registering.")
+                .setNegativeButton("Cancel",null).setPositiveButton("Format",(d,w)->armManager(new ManagerAction("format",t,null,null,null))).show(),false);
+        }
+        if(canManageSettings(t)){
+            button(body,c.counterEnabled()?"Disable test-tag counter":"Enable test-tag counter",()->settingDialog(c.counterEnabled()?"counter-disable":"counter-enable"),false);
+            if(c.protectedMemory()){
+                button(body,"Change test-tag write password",()->settingDialog("password-change"),false);
+                button(body,"Disable test-tag write password",()->settingDialog("password-disable"),false);
+                note(body,"To edit NDEF records, first disable write protection using your current password.");
+            }else button(body,"Enable test-tag write password",()->settingDialog("password-enable"),false);
+            note(body,"Password protection is write-only, not encryption. Keep your password safe; there is no reset or recovery.");
+        }else note(body,"Chip settings are inspect-only for unregistered, protected, locked or unsupported chips. Some settings are unavailable on other chip families.");
+        gap(body,8);heading(body,"NDEF contents");
+        if(!own){panelText(body,t.summary());note(body,"Register a new blank personal tag to edit or create NDEF records.");return;}
+        boolean edit=Boolean.TRUE.equals(t.writable)&&(c==null||!c.protectedMemory());
+        for(int j=0;j<managerDraft.size();j++){
+            final int i=j;NdefRecord r=managerDraft.get(j);
+            panelText(body,"Record "+(j+1)+" • "+new String(r.getType(),StandardCharsets.UTF_8)+"\n"+TagSnapshot.preview(r)+"\n"+r.getPayload().length+" payload bytes");
+            if(edit){button(body,"Edit record "+(j+1),()->recordDialog(i),false);
+                button(body,"Remove record "+(j+1),()->{if(!busy){managerDraft.remove(i);render();}},false);}
+        }
+        if(managerDraft.isEmpty())note(body,"No NDEF records.");
+        if(edit){
+            int bytes=draftMessage().length;panelText(body,"Draft: "+bytes+" / "+t.maxBytes+" bytes. Not written until Apply.");
+            button(body,"Add record / choose format",()->recordDialog(-1),false);
+            button(body,"Discard draft changes",()->{loadManager(t);render();},false);
+            button(body,"Apply NDEF changes to this tag",()->{
+                if(busy)return;byte[] message=draftMessage();
+                if(t.maxBytes<0||message.length>t.maxBytes){setStatus("Draft exceeds tag capacity or capacity is unknown.");return;}
+                new AlertDialog.Builder(this).setTitle("Write edited NDEF?")
+                    .setMessage("This replaces the NDEF message on this registered test tag only. Save a backup first if needed.")
+                    .setNegativeButton("Cancel",null).setPositiveButton("Apply",(d,w)->armManager(new ManagerAction("content",t,message,null,null))).show();
+            },true);
+        }else note(body,"This tag is not currently writable. NDEF changes are disabled.");
+    }
+    static final String[] RECORD_KINDS={"Website (HTTP/HTTPS)","Plain text","Email address","Telephone number","SMS URI","Location (geo URI)","JSON (application/json)"};
+    static int recordKind(NdefRecord r){
+        if(r.getTnf()==NdefRecord.TNF_WELL_KNOWN&&Arrays.equals(r.getType(),NdefRecord.RTD_TEXT))return 1;
+        if(r.getTnf()==NdefRecord.TNF_MIME_MEDIA&&"application/json".equals(new String(r.getType(),StandardCharsets.US_ASCII)))return 6;
+        android.net.Uri u=r.toUri();String scheme=u==null?"":u.getScheme();
+        if("http".equalsIgnoreCase(scheme)||"https".equalsIgnoreCase(scheme))return 0;
+        if("mailto".equalsIgnoreCase(scheme))return 2;if("tel".equalsIgnoreCase(scheme))return 3;
+        if("sms".equalsIgnoreCase(scheme))return 4;if("geo".equalsIgnoreCase(scheme))return 5;
+        return -1;
+    }
+    static NdefRecord createRecord(int kind,String value)throws Exception{
+        String v=value.trim();
+        if(v.isEmpty())throw new Exception("Enter a value");
+        if(v.length()>4096)throw new Exception("Record too long");
+        switch(kind){
+            case 0:
+                android.net.Uri uri=android.net.Uri.parse(v);
+                if(!("https".equalsIgnoreCase(uri.getScheme())||"http".equalsIgnoreCase(uri.getScheme()))||uri.getHost()==null)throw new Exception("Enter a full HTTP or HTTPS website");
+                return NdefRecord.createUri(uri);
+            case 1:return NdefRecord.createTextRecord("en",value);
+            case 2:return NdefRecord.createUri(v.startsWith("mailto:")?v:"mailto:"+v);
+            case 3:return NdefRecord.createUri(v.startsWith("tel:")?v:"tel:"+v);
+            case 4:return NdefRecord.createUri(v.startsWith("sms:")?v:"sms:"+v);
+            case 5:return NdefRecord.createUri(v.startsWith("geo:")?v:"geo:"+v);
+            case 6:JSONTokener tokener=new JSONTokener(v);tokener.nextValue();if(tokener.nextClean()!=0)throw new Exception("Invalid JSON");return NdefRecord.createMime("application/json",v.getBytes(StandardCharsets.UTF_8));
+            default:throw new Exception("Choose a supported record type");
+        }
+    }
+    byte[] draftMessage(){
+        NdefRecord[] records=managerDraft.isEmpty()?new NdefRecord[]{new NdefRecord(NdefRecord.TNF_EMPTY,new byte[0],new byte[0],new byte[0])}:managerDraft.toArray(new NdefRecord[0]);
+        return new NdefMessage(records).toByteArray();
+    }
+    void recordDialog(int index){
+        if(busy||managerTag==null||!enrolled(managerTag))return;
+        LinearLayout form=column();form.setPadding(dp(16),dp(8),dp(16),dp(8));
+        Spinner type=new Spinner(this);type.setAdapter(new ArrayAdapter<>(this,android.R.layout.simple_spinner_dropdown_item,RECORD_KINDS));add(form,type);
+        String initial="";
+        if(index>=0){NdefRecord r=managerDraft.get(index);int k=recordKind(r);type.setSelection(k<0?1:k);if(k>=0)initial=TagSnapshot.preview(r);else note(form,"Unknown record type. Editing replaces it with the selected standard format.");}
+        EditText value=input(form,"Enter record value",initial,true);
+        note(form,"Location example: geo:37.0,-120.0. Website: https://example.com");
+        AlertDialog dlg=new AlertDialog.Builder(this).setTitle(index<0?"Add NDEF record":"Edit NDEF record").setView(form)
+            .setNegativeButton("Cancel",null).setPositiveButton("Save draft",null).create();
+        dlg.setOnShowListener(v->dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(b->{
+            try{NdefRecord r=createRecord(type.getSelectedItemPosition(),value.getText().toString());if(index<0)managerDraft.add(r);else managerDraft.set(index,r);dlg.dismiss();render();}
+            catch(Exception e){value.setError(e.getMessage());}
+        }));dlg.show();
+    }
+    static byte[] parsePassword(String value)throws Exception{
+        if(!value.matches("[0-9a-fA-F]{8}"))throw new Exception("Use exactly 8 hexadecimal characters (4 bytes)");
+        byte[] p=new byte[4];for(int i=0;i<4;i++)p[i]=(byte)Integer.parseInt(value.substring(i*2,i*2+2),16);return p;
+    }
+    void settingDialog(String op){
+        if(busy||!canManageSettings(managerTag))return;
+        TagSnapshot t=managerTag;NtagProfile.Config c=managerConfig(t);
+        LinearLayout form=column();form.setPadding(dp(16),dp(8),dp(16),dp(8));
+        note(form,op.startsWith("counter")?"Changes whether the personal tag increments its counter. Existing count cannot be reset or edited.":"Password protects writes to this personal tag. It does not encrypt data. Keep the password; the app does not store it.");
+        EditText current=c.protectedMemory()?input(form,"Current password (8 hex digits)","",false):null;
+        EditText next=op.equals("password-enable")||op.equals("password-change")?input(form,"New password (8 hex digits)","",false):null;
+        EditText confirm=next==null?null:input(form,"Repeat new password","",false);
+        for(EditText e:new EditText[]{current,next,confirm})if(e!=null){e.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);e.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);}
+        AlertDialog dlg=new AlertDialog.Builder(this).setTitle("Confirm "+op.replace('-',' ')).setView(form).setNegativeButton("Cancel",null).setPositiveButton("Apply",null).create();
+        dlg.setOnShowListener(v->dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(b->{
+            byte[] old=null,n=null;
+            try{
+                if(current!=null)old=parsePassword(current.getText().toString());
+                if(next!=null){String p=next.getText().toString();if(!p.equalsIgnoreCase(confirm.getText().toString()))throw new Exception("New passwords do not match");n=parsePassword(p);
+                    if(p.equalsIgnoreCase("FFFFFFFF")||p.equals("00000000"))throw new Exception("Choose a non-default password");}
+                dlg.dismiss();armManager(new ManagerAction(op,t,null,old,n));
+            }catch(Exception e){if(old!=null)Arrays.fill(old,(byte)0);if(n!=null)Arrays.fill(n,(byte)0);setStatus(e.getMessage());if(next!=null)next.setError(e.getMessage());else if(current!=null)current.setError(e.getMessage());}
+        }));dlg.show();
+    }
+    void armManager(ManagerAction action){
+        if(busy||!resumed||adapter==null||!adapter.isEnabled()){action.clearSecrets();setStatus("Enable NFC and wait for the current operation.");return;}
+        Request r=new Request("manage-action",null,false);r.managerAction=action;arm(r);
+        if(pending.get()!=r)action.clearSecrets();
+    }
+    void validateSameTag(Tag tag,TagSnapshot t)throws IOException{
+        if(t==null||TagSnapshot.norm(t.uid).isEmpty()||!TagSnapshot.norm(t.uid).equals(TagSnapshot.norm(TagSnapshot.hex(tag.getId()))))throw new IOException("Different tag detected; no changes made");
+    }
+    String performManager(Tag tag,ManagerAction a)throws Exception{
+        TagSnapshot t=a.original;validateSameTag(tag,t);
+        if("format".equals(a.operation)){
+            NdefFormatable f=NdefFormatable.get(tag);
+            if(f==null||Ndef.get(tag)!=null)throw new IOException("Tag is not unformatted; no changes made");
+            f.connect();try{f.format(new NdefMessage(new NdefRecord(NdefRecord.TNF_EMPTY,new byte[0],new byte[0],new byte[0])));}finally{f.close();}
+            return "Format attempted. Scan again to confirm blank NDEF before registration.";
+        }
+        Ndef n=Ndef.get(tag);if(n==null)throw new IOException("NDEF access unavailable");
+        byte[] live;
+        n.connect();
+        try{
+            NdefMessage m=n.getNdefMessage();live=m==null?null:m.toByteArray();
+            if(!Arrays.equals(t.ndef,live))throw new IOException("Tag contents changed; scan again");
+            if("register".equals(a.operation)){
+                if(!n.isWritable()||!blank(m))throw new IOException("Only new blank writable tags may be registered");
+            }else if(!enrolled(t))throw new IOException("Tag is not registered or its content has changed");
+            if("content".equals(a.operation)){
+                if(!n.isWritable()||provisionedPassword(t))throw new IOException("Tag is not writable or write protected");
+                if(a.message==null||a.message.length>n.getMaxSize())throw new IOException("NDEF exceeds capacity");
+                n.writeNdefMessage(new NdefMessage(a.message));
+                NdefMessage after=n.getNdefMessage();
+                if(after==null||!Arrays.equals(a.message,after.toByteArray()))throw new IOException("Write readback differs; inspect tag before retry");
+                rememberPersonal(t,a.message,null);return "NDEF changes written and verified. Scan again to refresh settings.";
+            }
+        }finally{n.close();}
+        if("register".equals(a.operation)){
+            NtagInspector.Info info=NtagInspector.inspect(tag);
+            if(info.profile!=null&&(info.config==null||info.config.protectedMemory()||!info.config.basicPersonalSettings()))throw new IOException("Chip settings are unavailable or restricted; not registered");
+            rememberPersonal(t,live,false);return "Blank personal test tag registered. Scan again to edit.";
+        }
+        if(!canManageSettings(t))throw new IOException("Settings are not available for this personal test tag");
+        NtagInspector.changePersonalSetting(tag,managerConfig(t),a.operation,a.current,a.next);
+        if("password-enable".equals(a.operation)||"password-disable".equals(a.operation))
+            rememberPersonal(t,live,"password-enable".equals(a.operation));
+        return "Requested setting applied. Scan again to confirm live chip state.";
+    }
+
     void writeScreen(){
         heading(body,"Write or restore NDEF");note(body,"Only blank, writable tags are accepted. The new tag retains its own hardware ID. Read back and compare after writing.");
         button(body,"Choose saved backup",()->chooseBackup("Select source",s->{writeSnapshot=s;render();}),true);
@@ -294,6 +512,8 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
         }else note(body,"Load or scan both tags to compare.");
         compareRow("Field", "Tag A", "Tag B",false);
         compareRow("Hardware ID (UID)",a==null?"—":TagSnapshot.visible(a.uid),b==null?"—":TagSnapshot.visible(b.uid),a!=null&&b!=null&&"Different".equals(uidResult(a,b)));
+        if(a!=null&&b!=null&&"Match".equals(uidResult(a,b))&&a.chipInfo!=null&&b.chipInfo!=null&&a.chipInfo.has("counter")&&b.chipInfo.has("counter"))note(body,"Counter difference (B − A): "+(b.chipInfo.optInt("counter")-a.chipInfo.optInt("counter")));
+        compareRow("Chip / counter",a==null?"—":a.chipSummary(),b==null?"—":b.chipSummary(),false);
         compareRow("Scan location",a==null?"—":a.locationSummary(),b==null?"—":b.locationSummary(),false);
         compareRow("Name",a==null?"—":a.name,b==null?"—":b.name,false);
         compareRow("Tech / format",a==null?"—":a.ndefType,b==null?"—":b.ndefType,false);
@@ -427,20 +647,20 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
         if(!resumed||busy){setStatus("Wait for the current operation.");return;}
         if(adapter==null||!adapter.isEnabled()){setStatus("Enable NFC and retry.");return;}
         stopEmulation(false);cancelScan(false);
-        if(!r.kind.equals("write")&&locationEnabled&&!locationGranted()&&!locationWasAsked()){
+        if(!r.kind.equals("write")&&!r.kind.equals("manage-action")&&locationEnabled&&!locationGranted()&&!locationWasAsked()){
             setStatus("Grant location access if desired, then tap Scan again.");requestScanLocation();return;
         }
         startLocation(r);
         pending.set(r);
-        String msg=r.kind.equals("write")?"Hold a blank replacement tag. Keep the original away.":r.kind.startsWith("compare")?"Hold Tag "+sides[Integer.parseInt(r.kind.substring(7))]+".":"Hold the tag against the back of your phone.";
+        String msg=r.kind.equals("manage-action")?"Tap the same registered or new blank personal test tag.":r.kind.equals("write")?"Hold a blank replacement tag. Keep the original away.":r.kind.startsWith("compare")?"Hold Tag "+sides[Integer.parseInt(r.kind.substring(7))]+".":"Hold the tag against the back of your phone.";
         setStatus(msg+(r.captureLocation?(locationListener!=null?" Seeking location.":" "+locationReason+"."):""));
         try {adapter.enableReaderMode(this,this,NfcAdapter.FLAG_READER_NFC_A|NfcAdapter.FLAG_READER_NFC_B|NfcAdapter.FLAG_READER_NFC_F|NfcAdapter.FLAG_READER_NFC_V|NfcAdapter.FLAG_READER_NFC_BARCODE,null);
-            handler.postDelayed(()->{if(pending.compareAndSet(r,null)){disableReader();stopLocation();setStatus("Scan timed out after 30 seconds.");diag("TIMEOUT",r.kind);}},30000);
-        } catch(Exception ex){pending.set(null);stopLocation();setStatus("Could not activate reader: "+ex.getMessage());}
+            handler.postDelayed(()->{if(pending.compareAndSet(r,null)){if(r.managerAction!=null)r.managerAction.clearSecrets();disableReader();stopLocation();setStatus("Scan timed out after 30 seconds.");diag("TIMEOUT",r.kind);}},30000);
+        } catch(Exception ex){pending.set(null);if(r.managerAction!=null)r.managerAction.clearSecrets();stopLocation();setStatus("Could not activate reader: "+ex.getMessage());}
     }
     void disableReader(){if(adapter!=null)try{adapter.disableReaderMode(this);}catch(Exception ignored){}}
     void cancelScan(boolean announce){
-        Request p=pending.getAndSet(null);
+        Request p=pending.getAndSet(null);if(p!=null&&p.managerAction!=null)p.managerAction.clearSecrets();
         if(locationWait!=null){finishLocationWait();return;}
         if(!busy){disableReader();stopLocation();}
         if(announce)setStatus(busy?"Operation already in progress; hold tag until it finishes.":p==null?"No active scan.":"Scan cancelled.");
@@ -452,8 +672,9 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
         final String scanTime=Instant.now().toString();
         TagSnapshot captured=null;String result=null,error=null;
         try{
-            if(request.kind.equals("write")){boolean verified=writeTag(tag,request.source,request.allowFormat);result=verified?"Write complete. Read-back matched source NDEF bytes. Scan again to compare hardware IDs.":"Format/write completed; not yet verified. Re-scan the replacement and compare.";}
-            else {captured=readTag(tag);captured.captured=scanTime;result="Read complete. Hardware ID: "+TagSnapshot.visible(captured.uid);}
+            if(request.managerAction!=null){try{result=performManager(tag,request.managerAction);}finally{request.managerAction.clearSecrets();}}
+            else if(request.kind.equals("write")){boolean verified=writeTag(tag,request.source,request.allowFormat);result=verified?"Write complete. Read-back matched source NDEF bytes. Scan again to compare hardware IDs.":"Format/write completed; not yet verified. Re-scan the replacement and compare.";}
+            else {captured=readTag(tag);if(!request.kind.equals("patrol")){captured.liveChip=NtagInspector.inspect(tag);captured.chipInfo=captured.liveChip.json();}captured.captured=scanTime;result="Read complete. Hardware ID: "+TagSnapshot.visible(captured.uid);}
         }catch(Exception e){error=e.getClass().getSimpleName()+": "+(e.getMessage()==null?"NFC operation failed":e.getMessage());}
         final TagSnapshot c=captured;final String success=result,fail=error;
         runOnUiThread(()->{
@@ -479,14 +700,14 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
     }
     void completeScan(Request request,TagSnapshot c,String success,String fail){
             busy=false;
-            if(fail!=null){setStatus("Failed: "+fail);diag("NFC_ERROR",request.kind+"; "+fail.split(":")[0]);return;}
+            if(fail!=null){if(request.managerAction!=null){loadManager(null);render();}setStatus("Failed: "+fail);diag("NFC_ERROR",request.kind+"; "+fail.split(":")[0]);return;}
             setStatus(success);
             if(c!=null){
                 if(request.kind.startsWith("compare")){int idx=Integer.parseInt(request.kind.substring(7));compare[idx]=c;comparisonDiagnostic();}
-                else {last=c;if(request.kind.equals("patrol")){patrolEvent("CHECKPOINT_SCAN",c);setStatus("Demo checkpoint logged. "+success);}}
+                else {last=c;if(request.kind.equals("manager"))loadManager(c);if(request.kind.equals("patrol")){patrolEvent("CHECKPOINT_SCAN",c);setStatus("Demo checkpoint logged. "+success);}}
                 diag("NFC_READ","records="+c.records().length+"; UID available="+!c.uid.isEmpty()+"; location="+(c.scanLocation!=null?"captured":c.locationStatus));
                 setStatus(status+" • "+(c.scanLocation!=null?"Location captured":c.locationStatus));
-            } else {diag("NFC_WRITE",success.startsWith("Write complete")?"NDEF verified":"Format/write; re-scan required");compare[0]=request.source;}
+            } else if(request.managerAction!=null){loadManager(null);diag("TAG_MANAGER",request.managerAction.operation+" completed; re-scan needed");} else {diag("NFC_WRITE",success.startsWith("Write complete")?"NDEF verified":"Format/write; re-scan required");compare[0]=request.source;}
             render();
     }
     TagSnapshot readTag(Tag tag) throws Exception {
