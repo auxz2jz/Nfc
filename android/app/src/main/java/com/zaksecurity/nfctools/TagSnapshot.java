@@ -13,7 +13,8 @@ final class TagSnapshot {
     int maxBytes;
     Boolean writable;
     byte[] ndef;
-    JSONObject scanLocation;
+    JSONObject scanLocation, chipInfo;
+    NtagInspector.Info liveChip;
     String locationStatus="Not recorded (older backup or non-scan)";
     TagSnapshot(String name, String uid, String captured, String type, String[] tech, int maxBytes, Boolean writable, byte[] bytes, String origin){
         this.name=name;this.uid=uid;this.captured=captured;this.ndefType=type;this.tech=tech;this.maxBytes=maxBytes;this.writable=writable;this.ndef=bytes;this.origin=origin;
@@ -31,6 +32,7 @@ final class TagSnapshot {
           .put("writable",writable==null?JSONObject.NULL:writable).put("ndefMessageBase64",ndef==null?JSONObject.NULL:enc(ndef)).put("origin",origin);
         o.put("locationStatus",locationStatus);
         if(scanLocation!=null)o.put("scanLocation",scanLocation);
+        if(chipInfo!=null)o.put("chipInfo",chipInfo);
         return o;
     }
     static TagSnapshot fromJson(JSONObject o) throws Exception {
@@ -40,6 +42,7 @@ final class TagSnapshot {
             if(data!=null){if(data.length>131072)throw new Exception("NDEF message too large");new NdefMessage(data);}
             TagSnapshot snapshot=new TagSnapshot(o.optString("name","Imported tag"),o.optString("hardwareUid",""),o.optString("capturedAt",Instant.now().toString()),o.optString("ndefType","Unknown"),tech.toArray(new String[0]),o.optInt("maxBytes",-1),o.isNull("writable")?null:o.getBoolean("writable"),data,"Imported/native");
             snapshot.locationStatus=o.optString("locationStatus","Not recorded (older backup)");
+            snapshot.chipInfo=o.optJSONObject("chipInfo");
             snapshot.scanLocation=validatedLocation(o.optJSONObject("scanLocation"));
             if(snapshot.scanLocation==null&&"Captured".equals(snapshot.locationStatus))snapshot.locationStatus="Unavailable (invalid location data)";
             return snapshot;
@@ -113,12 +116,35 @@ final class TagSnapshot {
         }catch(Exception ignored){}
         return "(binary or nested payload)";
     }
+    String chipSummary(){
+        if(chipInfo==null)return "Not inspected";
+        JSONObject o=chipInfo;
+        StringBuilder s=new StringBuilder(o.optString("model","Unknown chip"));
+        s.append("\n").append(o.optString("status","Configuration unavailable"));
+        if(o.has("userBytes"))s.append("\nChip user memory: ").append(o.optInt("userBytes")).append(" bytes");
+        if(o.has("staticLockBits"))s.append("\nStatic lock bits: ").append(o.optString("staticLockBits"));
+        if(o.has("dynamicLockBits"))s.append("\nDynamic lock bits: ").append(o.optString("dynamicLockBits"));
+        if(o.has("capabilityContainer"))s.append("\nCapability container: ").append(o.optString("capabilityContainer"));
+        s.append("\nHardware counter: ").append(o.has("counter")?o.optString("counter"):"Unavailable");
+        if(o.has("counterEnabled")){
+            s.append("\nCounter enabled: ").append(o.optBoolean("counterEnabled")?"Yes":"No");
+            s.append("\nCounter password protected: ").append(o.optBoolean("counterProtected")?"Yes":"No");
+            s.append("\nPassword protection: ").append(o.optBoolean("passwordEnabled")?(o.optBoolean("readWriteProtected")?"Read + write":"Write only"):"Off");
+            s.append("\nConfiguration permanently locked: ").append(o.optBoolean("configLocked")?"Yes":"No");
+            s.append("\nFailed password attempt limit: ").append(o.optInt("authLimit")==0?"Not limited":o.optString("authLimit"));
+            int mode=o.optInt("mirrorMode");
+            s.append("\nUID/counter mirror: ").append(o.optBoolean("mirrorActive")?(mode==1?"UID":mode==2?"Counter":"UID + counter"):"Off");
+            s.append("\nStrong modulation: ").append(o.optBoolean("strongModulation")?"On":"Off");
+        }
+        return s.toString();
+    }
     String summary(){
         StringBuilder s=new StringBuilder();
         s.append("Hardware ID (UID): ").append(visible(uid)).append("\nCaptured: ").append(captured)
           .append("\nTag format: ").append(visible(ndefType)).append("\nTechnologies: ").append(tech.length==0?"Unavailable":String.join(", ",tech))
           .append("\nCapacity: ").append(maxBytes>=0?maxBytes+" bytes":"Unavailable").append("\nWritable: ").append(writable==null?"Unknown":writable?"Yes":"No")
           .append("\nNDEF message: ").append(ndef==null?"Unavailable / not formatted":ndef.length+" bytes").append("\nRecord count: ").append(records().length);
+        s.append("\n\nChip information:\n").append(chipSummary());
         s.append("\n\nScan location (phone metadata):\n").append(locationSummary());
         int i=0; for(NdefRecord r:records()){
             s.append("\n\nRECORD ").append(++i).append("\nTNF: ").append(r.getTnf()).append("\nType: ").append(new String(r.getType(),StandardCharsets.UTF_8))
