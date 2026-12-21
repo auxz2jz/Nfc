@@ -1,4 +1,4 @@
-# ZAK NFC Tools — native Android, v0.1.3
+# ZAK NFC Tools — native Android, v0.1.4
 
 Standalone Java Android app (package com.zaksecurity.nfctools, min SDK 26, target SDK 35). The original GitHub Pages application is retained separately.
 
@@ -17,6 +17,8 @@ Standalone Java Android app (package com.zaksecurity.nfctools, min SDK 26, targe
 - For personal test tags only: register a new blank writable NDEF tag, then edit text, HTTP/HTTPS website, email, telephone, SMS, geo and JSON records (add, replace, remove, write/readback verification with capacity and same-UID/content checks). Compatible unformatted new blank tags may be explicitly initialized, then re-scanned and registered. This is not a general raw memory writer.
 - Supported NTAG21x personal-tag configuration: toggle hardware counter enablement, set/change/disable write-only password protection. Settings are available only on locally enrolled blank-origin tags with matching content and supported public configuration. Protected changes require the current password; the app does not recover passwords, guess passwords or store passwords. It does not change the hardware UID, recorded counter value, permanent lock bits, mirror, authentication attempt limits, or protected sectors. Operation results require a rescan; never treat a matching UID as proof of authentic hardware. Do not use production credentials. Test on spare tags first; loss of RF during a configuration change may leave a partial write.
 
+- v0.1.4: Tag Manager always shows password enable/change/disable, counter enable/disable, registration, NDEF initialization, add/edit/remove/apply controls. Disabled controls show a specific reason, with chip/password/writable/registration state summarized at the top. Existing authorization checks remain unchanged. Manager scans add a capability-only diagnostic event (reported model, config availability, password/lock/counter state, writable flag, record count, capacity and availability reason codes); no actual UID, password, NDEF data, counter value or location coordinates are exported in diagnostics.
+
 ## Boundaries and validation
 
 This tool is for owned and authorized tags/test readers only. No production credential authentication or protected sectors are copied. Android does not allow an app to select the hardware UID it broadcasts. The original UID is stored only as metadata; the emulated UID is controller-assigned. HCE presents an ISO-DEP Type 4 app, not a Type 2 NTAG215 clone. The application deactivates RF emulation when paused; the explicitly selected in-memory session resumes when the foreground activity returns. Stop or switching tabs ends the session. HCE is never stored as an active session on disk. Some readers won't accept HCE. Web import reconstructs logical NDEF records; it may normalize the wire encoding. Native NDEF serialization is not a raw chip-memory image.
@@ -24,6 +26,8 @@ This tool is for owned and authorized tags/test readers only. No production cred
 The APK was compiled against the official Android API 35 platform and Build Tools 35.0.0 and signed with a private local test key. Signature and ZIP alignment verified. The pure Java protocol test covers application selection, capability file, exact payload reading, denied writes, out-of-range reads, malformed commands and deactivation. Version 0.1.1 adds lifecycle status synchronization and privacy-preserving reader command/payload coverage telemetry. All 14 protocol and 10 telemetry unit tests passed. The user verified that v0.1.0 launches and can reach its active state on a Samsung S22 Ultra; v0.1.1 and actual reader interoperability still need on-device testing. v0.1.2 adds 11 pure Java location-validation/selection tests; Android location provider behavior still needs physical-device validation.
 
 v0.1.3 adds 21 pure Java NTAG version, counter and configuration-policy tests, in addition to the 35 prior tests. Android NFC transceive, actual chip settings and password write operations require physical-device testing.
+
+v0.1.4 adds 59 pure Java availability assertions for visible/disabled states, including registration, protected/locked/unsupported chips, password actions and editor capacity. All 115 automated assertions/tests passed. The native UI and physical tag operations still require on-device confirmation.
 
 ## Build
 
