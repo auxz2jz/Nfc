@@ -1,4 +1,4 @@
-# ZAK NFC Tools — native Android, v0.1.4
+# ZAK NFC Tools — native Android, v0.1.5
 
 Standalone Java Android app (package com.zaksecurity.nfctools, min SDK 26, target SDK 35). The original GitHub Pages application is retained separately.
 
@@ -19,6 +19,10 @@ Standalone Java Android app (package com.zaksecurity.nfctools, min SDK 26, targe
 
 - v0.1.4: Tag Manager always shows password enable/change/disable, counter enable/disable, registration, NDEF initialization, add/edit/remove/apply controls. Disabled controls show a specific reason, with chip/password/writable/registration state summarized at the top. Existing authorization checks remain unchanged. Manager scans add a capability-only diagnostic event (reported model, config availability, password/lock/counter state, writable flag, record count, capacity and availability reason codes); no actual UID, password, NDEF data, counter value or location coordinates are exported in diagnostics.
 
+- v0.1.5: known-password verification on recognized, already password-protected personal NTAG213/215/216 tags with readable public configuration. No blank-tag registration requirement for verification. The user enters the existing 4-byte password (8 hexadecimal digits) twice and confirms ownership; one authentication attempt, no password storage or guessing. Incorrect passwords on chips with a limited attempt count may permanently block access; a prominent warning is displayed.
+- Separate existing-personal-tag password change/disable operations require the current password, explicit ownership confirmation, matching saved scan backup, same scanned UID and unchanged public configuration. Changes are disallowed on permanent configuration locks, read/write protection, counter-password protection, or limited-attempt configurations. The operations change only the verified password or write-protection enforcement, not NDEF content, hardware UID, hardware lock bits, counter options or other flags. Verification does not register the tag or unlock a future NFC session. On each operation the existing known password is required. Password verification uses normal reader activations and may increment an enabled hardware counter.
+- Diagnostics add reason codes for known password verification and changes, existence of a password attempt limit, counter password protection, mirror state, protection scope and read/write protection. No password bytes, actual tag IDs, payloads, coordinates, or actual counter values.
+
 ## Boundaries and validation
 
 This tool is for owned and authorized tags/test readers only. No production credential authentication or protected sectors are copied. Android does not allow an app to select the hardware UID it broadcasts. The original UID is stored only as metadata; the emulated UID is controller-assigned. HCE presents an ISO-DEP Type 4 app, not a Type 2 NTAG215 clone. The application deactivates RF emulation when paused; the explicitly selected in-memory session resumes when the foreground activity returns. Stop or switching tabs ends the session. HCE is never stored as an active session on disk. Some readers won't accept HCE. Web import reconstructs logical NDEF records; it may normalize the wire encoding. Native NDEF serialization is not a raw chip-memory image.
@@ -28,6 +32,8 @@ The APK was compiled against the official Android API 35 platform and Build Tool
 v0.1.3 adds 21 pure Java NTAG version, counter and configuration-policy tests, in addition to the 35 prior tests. Android NFC transceive, actual chip settings and password write operations require physical-device testing.
 
 v0.1.4 adds 59 pure Java availability assertions for visible/disabled states, including registration, protected/locked/unsupported chips, password actions and editor capacity. All 115 automated assertions/tests passed. The native UI and physical tag operations still require on-device confirmation.
+
+v0.1.5 adds explicit existing-password policy tests. The Android password authentication and hardware changes must still be verified on actual personal test tags; no physical tag was available during automated testing.
 
 ## Build
 
