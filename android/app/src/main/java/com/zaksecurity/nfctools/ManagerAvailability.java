@@ -25,7 +25,12 @@ final class ManagerAvailability {
         CAPACITY_UNKNOWN("Tag capacity is unavailable."),
         TOO_LARGE("Draft exceeds the tag's available NDEF capacity."),
         NO_RECORD("No record is available to edit."),
-        NO_DRAFT_CHANGE("No changes to apply yet.");
+        NO_DRAFT_CHANGE("No changes to apply yet."),
+        BACKUP_REQUIRED("Save a backup of this scan before changing password settings."),
+        LIMITED_ATTEMPTS("The chip has a password-attempt limit. Use the original provisioning software to change protection."),
+        COUNTER_PASSWORD("The password also protects the counter. Changing protection is not supported."),
+        READ_WRITE_PROTECTED("Only publicly readable, write-password-protected tags are supported for password changes."),
+        MANAGED_STATE_CHANGED("This tag was previously registered here. Restore its app-managed state before changing settings.");
         final String message;
         Reason(String message){this.message=message;}
     }
@@ -68,6 +73,27 @@ final class ManagerAvailability {
           case "counter-disable":return c.counterEnabled()?Reason.READY:Reason.COUNTER_OFF;
           default:return Reason.UNSUPPORTED_SETTINGS;
         }
+    }
+    static Reason verifyPassword(boolean scanned,boolean uid,boolean knownModel,NtagProfile.Config c){
+        if(!scanned)return Reason.NOT_SCANNED;
+        if(!uid)return Reason.UID_UNKNOWN;
+        if(!knownModel)return Reason.UNSUPPORTED_CHIP;
+        if(c==null)return Reason.CONFIG_UNAVAILABLE;
+        if(!c.protectedMemory())return Reason.PASSWORD_OFF;
+        return Reason.READY;
+    }
+    /** Verification is not authority to edit unrelated fields or register an existing tag. */
+    static Reason existingPassword(Reason verification,NtagProfile.Config c,boolean previous,boolean backup){
+        if(verification!=Reason.READY)return verification;
+        if(c==null)return Reason.CONFIG_UNAVAILABLE;
+        if(!c.protectedMemory())return Reason.PASSWORD_OFF;
+        if(previous)return Reason.MANAGED_STATE_CHANGED;
+        if(c.configLocked())return Reason.CONFIG_LOCKED;
+        if(c.readWriteProtection())return Reason.READ_WRITE_PROTECTED;
+        if(c.counterProtected())return Reason.COUNTER_PASSWORD;
+        if(c.failedAttemptLimit()!=0)return Reason.LIMITED_ATTEMPTS;
+        if(!backup)return Reason.BACKUP_REQUIRED;
+        return Reason.READY;
     }
     static Reason apply(Reason content,int capacity,int size,boolean changed){
         if(content!=Reason.READY)return content;
